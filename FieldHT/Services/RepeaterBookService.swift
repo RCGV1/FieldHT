@@ -1,231 +1,205 @@
-//
-//  RepeaterBookService.swift
-//
-
 import Foundation
 
-public struct RepeaterBookResponse: Codable {
-    public let count: Int
-    public let results: [RepeaterResult]
+struct RepeaterResult: Decodable {
+    let frequency: String?
+    let inputFreq: String?
+    let pl: String?
+    let tsq: String?
+    let callsign: String?
+    let nearestCity: String?
+    let landmark: String?
+    let state: String?
+    let analog: String?
+    private let stateID: ListingIdentifier?
+    private let repeaterID: ListingIdentifier?
 
-    enum CodingKeys: String, CodingKey {
-        case count
-        case results
-    }
+    private struct ListingIdentifier: Decodable {
+        let value: String
 
-    public init(count: Int, results: [RepeaterResult]) {
-        self.count = count
-        self.results = results
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        if let intCount = try? container.decode(Int.self, forKey: .count) {
-            count = intCount
-        } else if let stringCount = try? container.decode(String.self, forKey: .count),
-                  let intCount = Int(stringCount.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            count = intCount
-        } else {
-            count = 0
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let value = try? container.decode(String.self) {
+                self.value = value
+            } else {
+                value = String(try container.decode(Int.self))
+            }
         }
-        results = try container.decodeIfPresent([RepeaterResult].self, forKey: .results) ?? []
     }
-}
-
-public struct RepeaterResult: Codable, Sendable {
-    public let frequency: String
-    public let inputFreq: String
-    public let pl: String
-    public let callsign: String?
 
     enum CodingKeys: String, CodingKey {
         case frequency = "Frequency"
         case inputFreq = "Input Freq"
         case pl = "PL"
+        case tsq = "TSQ"
         case callsign = "Callsign"
+        case nearestCity = "Nearest City"
+        case landmark = "Landmark"
+        case state = "State"
+        case analog = "FM Analog"
+        case stateID = "State ID"
+        case repeaterID = "Rptr ID"
     }
-    
-    /// Convert frequency string to Double (MHz)
-    public var frequencyMHz: Double? {
-        // Handle formats like "146.520" or "146.520000"
-        return Double(frequency.trimmingCharacters(in: .whitespaces))
+
+    var frequencyMHz: Double? { Self.frequencyMHz(frequency) }
+    var inputFreqMHz: Double? { Self.frequencyMHz(inputFreq) }
+    var subAudio: SubAudio? { Self.ctcss(pl) }
+    var receiveTone: SubAudio? { Self.ctcss(tsq) }
+
+    var location: String {
+        [nearestCity, state].compactMap(Self.nonempty).joined(separator: ", ")
     }
-    
-    /// Convert input frequency string to Double (MHz)
-    public var inputFreqMHz: Double? {
-        return Double(inputFreq.trimmingCharacters(in: .whitespaces))
+
+    var siteName: String? { Self.nonempty(landmark) }
+
+    var attributionURL: URL { detailsURL ?? ChirpChannelImporter.repeaterBookURL }
+
+    var detailsURL: URL? {
+        guard let stateID = Self.nonempty(stateID?.value),
+              let repeaterID = Self.nonempty(repeaterID?.value) else { return nil }
+
+        var components = URLComponents(string: "https://www.repeaterbook.com/repeaters/details.php")!
+        components.queryItems = [
+            URLQueryItem(name: "state_id", value: stateID),
+            URLQueryItem(name: "ID", value: repeaterID)
+        ]
+        return components.url
     }
-    
-    /// Convert PL (CTCSS tone) string to SubAudio
-    public var subAudio: SubAudio? {
-        guard let plValue = Double(pl.trimmingCharacters(in: .whitespaces)) else {
-            return nil
-        }
-        // PL values are typically CTCSS frequencies in Hz
-        return .frequency(plValue)
+
+    private nonisolated static func nonempty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func frequencyMHz(_ value: String?) -> Double? {
+        guard let value = nonempty(value), let mhz = Double(value), ChannelPlan.isRadioFrequency(mhz) else { return nil }
+        return mhz
+    }
+
+    private static func ctcss(_ value: String?) -> SubAudio? {
+        guard let value = nonempty(value), let hz = Double(value), (67...254.1).contains(hz) else { return nil }
+        return .frequency(hz)
     }
 }
 
-public final class RepeaterBookService {
-    public static let apiTokenDefaultsKey = "com.fieldHT.repeaterBookAPIToken"
+final class RepeaterBookService {
+    static let shared = RepeaterBookService()
 
-    public static let defaultBaseURL = URL(string: "https://www.repeaterbook.com/api/export.php")!
-    public static let defaultROWBaseURL = URL(string: "https://www.repeaterbook.com/api/exportROW.php")!
+    // Keep this literal in sync with the User-Agent registered with RepeaterBook.
+    private static let registeredUserAgent = "FieldHT/1.32 (+https://github.com/RCGV1/FieldHT; benjaminfaer@gmail.com)"
+    private static let endpoint = URL(string: "https://www.repeaterbook.com/api/export.php")!
 
     private let session: URLSession
-    private let baseURL: URL
-    private let rowBaseURL: URL
-    private let userAgent: String
     private let tokenProvider: () -> String?
+    private var retryAfter: Date?
 
-    public init(
-        session: URLSession = .shared,
-        baseURL: URL = RepeaterBookService.defaultBaseURL,
-        rowBaseURL: URL = RepeaterBookService.defaultROWBaseURL,
-        userAgent: String = "FieldHT/1.31 (+https://fieldht.app; contact@fieldht.app)",
-        tokenProvider: @escaping () -> String? = {
-            UserDefaults.standard.string(forKey: RepeaterBookService.apiTokenDefaultsKey)
-        }
+    init(
+        configuration: URLSessionConfiguration = .ephemeral,
+        tokenProvider: (() -> String?)? = nil
     ) {
-        self.session = session
-        self.baseURL = baseURL
-        self.rowBaseURL = rowBaseURL
-        self.userAgent = userAgent
-        self.tokenProvider = tokenProvider
+        configuration.urlCache = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        session = URLSession(configuration: configuration, delegate: RepeaterBookRedirectPolicy(), delegateQueue: nil)
+        self.tokenProvider = tokenProvider ?? { RepeaterBookCredential.load() }
     }
 
-    public func searchRepeaters(
-        country: String,
-        state: String?,
-        city: String?
-    ) async throws -> [RepeaterResult] {
-
-        var components = URLComponents(url: endpointURL(for: country), resolvingAgainstBaseURL: false)!
-        var queryItems = [
-            URLQueryItem(name: "city", value: city)
-        ]
-
-        if isNorthAmerican(country) {
-            queryItems.append(URLQueryItem(name: "state_id", value: state))
-        } else {
-            queryItems.append(URLQueryItem(name: "country", value: country))
-        }
-
-        components.queryItems = queryItems.filter { $0.value?.isEmpty == false }
-
-        guard let url = components.url else {
-            throw RepeaterBookError.invalidURL
-        }
-        
-        print("RepeaterBookService: GET \(url)")
-        return try await fetch(url: url).results
+    nonisolated static func normalizedCallsign(_ text: String) -> String? {
+        let callsign = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard callsign.range(of: #"^[A-Z0-9]{1,3}[0-9][A-Z]{1,4}$"#, options: .regularExpression) != nil else { return nil }
+        return callsign
     }
-    
-    /// Search for a repeater by callsign
-    /// - Parameter callsign: The callsign to search for (e.g., "W1AW")
-    /// - Returns: Array of matching repeater results
-    public func searchByCallsign(_ callsign: String) async throws -> [RepeaterResult] {
-        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+
+    var canLookup: Bool { token != nil }
+
+    func searchByCallsign(_ text: String) async throws -> [RepeaterResult] {
+        guard let callsign = Self.normalizedCallsign(text) else { throw RepeaterBookError.invalidCallsign }
+        guard let token else { throw RepeaterBookError.missingAPIToken }
+        if let retryAfter, retryAfter > .now { throw RepeaterBookError.rateLimited }
+
+        var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "callsign", value: callsign.uppercased().trimmingCharacters(in: .whitespaces))
+            URLQueryItem(name: "callsign", value: callsign),
+            URLQueryItem(name: "mode", value: "analog")
         ]
+        var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue(Self.registeredUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(token, forHTTPHeaderField: "X-RB-App-Token")
 
-        guard let url = components.url else {
-            throw RepeaterBookError.invalidURL
-        }
-        
-        print("RepeaterBookService: Searching by callsign \(callsign) - GET \(url)")
-        return try await fetch(url: url).results
-    }
-
-    private func fetch(url: URL) async throws -> RepeaterBookResponse {
-        let request = try makeRequest(url: url)
         let (data, response) = try await session.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
+        guard let http = response as? HTTPURLResponse, http.url == request.url else {
             throw RepeaterBookError.invalidResponse
         }
-
-        guard httpResponse.statusCode == 200 else {
-            throw decodeAPIError(statusCode: httpResponse.statusCode, data: data)
+        switch http.statusCode {
+        case 200:
+            let response = try JSONDecoder().decode(RepeaterBookResponse.self, from: data)
+            return (response.results ?? []).filter {
+                $0.callsign.flatMap(Self.normalizedCallsign) == callsign &&
+                $0.analog?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("No") != .orderedSame
+            }
+        case 300..<400:
+            throw RepeaterBookError.redirectRefused
+        case 429:
+            retryAfter = Self.nextLookupDate(http.value(forHTTPHeaderField: "Retry-After"))
+            throw RepeaterBookError.rateLimited
+        default:
+            // Server response bodies can contain request details. Show only the status.
+            throw RepeaterBookError.apiError(statusCode: http.statusCode)
         }
-
-        return try JSONDecoder().decode(RepeaterBookResponse.self, from: data)
     }
 
-    private func makeRequest(url: URL) throws -> URLRequest {
-        guard let token = normalizedToken else {
-            throw RepeaterBookError.missingAPIToken
+    private var token: String? {
+        RepeaterBookCredential.normalized(tokenProvider())
+    }
+
+    private static func nextLookupDate(_ header: String?) -> Date {
+        let now = Date()
+        if let header {
+            if let seconds = Double(header), seconds.isFinite, seconds > 0 { return now.addingTimeInterval(seconds) }
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.timeZone = TimeZone(secondsFromGMT: 0)
+            parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+            if let date = parser.date(from: header), date > now { return date }
         }
-
-        var request = URLRequest(url: url)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(token, forHTTPHeaderField: "X-RB-App-Token")
-        return request
-    }
-
-    private var normalizedToken: String? {
-        let token = tokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return token.isEmpty ? nil : token
-    }
-
-    private func endpointURL(for country: String) -> URL {
-        isNorthAmerican(country) ? baseURL : rowBaseURL
-    }
-
-    private func isNorthAmerican(_ country: String) -> Bool {
-        let normalized = country.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized.isEmpty ||
-            normalized == "us" ||
-            normalized == "usa" ||
-            normalized == "united states" ||
-            normalized == "united states of america" ||
-            normalized == "ca" ||
-            normalized == "canada"
-    }
-
-    private func decodeAPIError(statusCode: Int, data: Data) -> RepeaterBookError {
-        if let apiError = try? JSONDecoder().decode(RepeaterBookAPIError.self, from: data),
-           let message = apiError.message {
-            return .apiError(statusCode: statusCode, errorCode: apiError.errorCode, message: message)
-        }
-
-        let message = String(data: data, encoding: .utf8) ?? "Unknown RepeaterBook API error"
-        return .apiError(statusCode: statusCode, errorCode: nil, message: message)
+        return now.addingTimeInterval(60)
     }
 }
 
-private struct RepeaterBookAPIError: Decodable {
-    let ok: Bool?
-    let errorCode: String?
-    let message: String?
-
-    enum CodingKeys: String, CodingKey {
-        case ok
-        case errorCode = "error_code"
-        case message
+final class RepeaterBookRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
-public enum RepeaterBookError: Error, Equatable, LocalizedError {
+private struct RepeaterBookResponse: Decodable {
+    let results: [RepeaterResult]?
+}
+
+enum RepeaterBookError: Error, Equatable, LocalizedError {
     case missingAPIToken
-    case invalidURL
+    case invalidCallsign
     case invalidResponse
-    case apiError(statusCode: Int, errorCode: String?, message: String)
+    case redirectRefused
+    case rateLimited
+    case apiError(statusCode: Int)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .missingAPIToken:
-            return "RepeaterBook now requires an app-bound API token. Add your RepeaterBook API token in Settings."
-        case .invalidURL:
-            return "The RepeaterBook request URL could not be built."
+            return "Live lookup requires your own RepeaterBook token issued for FieldHT."
+        case .invalidCallsign:
+            return "Enter a complete amateur radio callsign."
         case .invalidResponse:
             return "RepeaterBook returned an invalid response."
-        case .apiError(let statusCode, let errorCode, let message):
-            if let errorCode {
-                return "RepeaterBook API error \(statusCode) (\(errorCode)): \(message)"
-            }
-            return "RepeaterBook API error \(statusCode): \(message)"
+        case .redirectRefused:
+            return "RepeaterBook redirected the request. The lookup was stopped."
+        case .rateLimited:
+            return "RepeaterBook is limiting requests. Wait before trying again."
+        case .apiError(let statusCode):
+            return "RepeaterBook declined the request (HTTP \(statusCode))."
         }
     }
 }

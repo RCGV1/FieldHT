@@ -3,7 +3,9 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var radioManager: RadioManager
     @StateObject private var viewModel = SettingsViewModel()
-    @AppStorage(RepeaterBookService.apiTokenDefaultsKey) private var repeaterBookAPIToken = ""
+    @State private var repeaterBookAPIToken = ""
+    @State private var hasRepeaterBookToken = false
+    @State private var repeaterBookTokenError: String?
 
     var body: some View {
         Group {
@@ -36,6 +38,7 @@ struct SettingsView: View {
             viewModel.setRadioController(isConnected ? radioManager.radioController : nil)
         }
         .onAppear {
+            hasRepeaterBookToken = RepeaterBookCredential.load() != nil
             if radioManager.isConnected {
                 viewModel.setRadioController(radioManager.radioController)
             }
@@ -87,12 +90,35 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
-                if !repeaterBookAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button(role: .destructive) {
-                        repeaterBookAPIToken = ""
-                    } label: {
-                        Label("Clear RepeaterBook Token", systemImage: "trash")
+                Button("Save RepeaterBook Token") {
+                    guard RepeaterBookCredential.normalized(repeaterBookAPIToken) != nil else {
+                        repeaterBookTokenError = "Enter a personal RepeaterBook token issued for FieldHT."
+                        return
                     }
+                    guard RepeaterBookCredential.save(repeaterBookAPIToken) else {
+                        repeaterBookTokenError = "The token could not be saved to the Keychain."
+                        return
+                    }
+                    hasRepeaterBookToken = true
+                    repeaterBookAPIToken = ""
+                    repeaterBookTokenError = nil
+                }
+                .disabled(repeaterBookAPIToken.isEmpty)
+
+                if hasRepeaterBookToken {
+                    Button(role: .destructive) {
+                        if RepeaterBookCredential.clear() {
+                            hasRepeaterBookToken = false
+                            repeaterBookTokenError = nil
+                        } else {
+                            repeaterBookTokenError = "The token could not be removed from the Keychain."
+                        }
+                    } label: {
+                        Label("Clear Saved Token", systemImage: "trash")
+                    }
+                }
+                if let repeaterBookTokenError {
+                    Text(repeaterBookTokenError).foregroundStyle(.red)
                 }
 
                 Link(destination: URL(string: "https://www.repeaterbook.com/user/api_apps.php")!) {
@@ -101,7 +127,7 @@ struct SettingsView: View {
             } header: {
                 Label("RepeaterBook", systemImage: "antenna.radiowaves.left.and.right")
             } footer: {
-                Text("RepeaterBook now requires an approved app-bound API token for lookups. FieldHT stores this token locally and sends it only as the RepeaterBook API token header.")
+                Text("Online lookup requires a personal token issued specifically for FieldHT by RepeaterBook. You can also import a CHIRP CSV using Find Repeaters in Channels.")
             }
         }
         .disabled(viewModel.isSaving)

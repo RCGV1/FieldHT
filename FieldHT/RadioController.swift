@@ -1212,6 +1212,45 @@ public class RadioController: ObservableObject {
         }
     }
 
+    /// Applies the exact slots approved in a channel plan after checking the live radio.
+    func writeReviewedChannels(_ writes: [ReviewedChannelWrite], inRegion region: Int) async throws {
+        guard isConnected, !writes.isEmpty else { throw ChannelPlanError.radioChanged }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        isPerformingMaintenance = true
+        defer { isPerformingMaintenance = false }
+
+        guard (0..<deviceInfo.regionCount).contains(region),
+              try await connection.getStatus().currRegion == region else {
+            throw ChannelPlanError.radioChanged
+        }
+        for write in writes {
+            guard (0..<min(30, deviceInfo.channelCount)).contains(write.id),
+                  write.channel.channelID == write.id else { throw RadioError.invalidChannelID }
+            try await validateChannelForWrite(write.channel)
+        }
+        for write in writes {
+            guard try await connection.getChannel(write.id) == write.previous else {
+                throw ChannelPlanError.slotChanged(write.id)
+            }
+        }
+        guard try await connection.getStatus().currRegion == region else { throw ChannelPlanError.radioChanged }
+
+        var confirmed = 0
+        for write in writes {
+            do {
+                try await connection.setRegionChannel(regionID: region, slot: write.id, channel: write.channel)
+            } catch {
+                throw ChannelPlanError.writeFailed(confirmed: confirmed, slot: write.id, detail: error.localizedDescription)
+            }
+            channels[region, default: [:]][write.id] = write.channel
+            confirmed += 1
+        }
+        objectWillChange.send()
+    }
+
     /// Save a detected receive frequency as a receive-only memory channel.
     public func saveScanHit(
         frequencyMHz: Double,

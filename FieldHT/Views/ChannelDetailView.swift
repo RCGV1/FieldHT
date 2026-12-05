@@ -32,17 +32,20 @@ struct ChannelDetailView: View {
     @State private var hasChanges = false
     @State private var showDiscardAlert = false
     
-    @StateObject private var networkMonitor = NetworkMonitor.shared
-    @State private var showAutofillPrompt = false
-    @State private var isAutofilling = false
-    @State private var autofillError: String?
-    
+    @State private var lookupTask: Task<Void, Never>?
+    @State private var repeaterMatches: RepeaterMatches?
+    @State private var selectedRepeater: RepeaterResult?
+    @State private var lookupError: String?
     @FocusState private var rxFieldFocused: Bool
     @FocusState private var txFieldFocused: Bool
     @FocusState private var nameFieldFocused: Bool
-    
-    private let repeaterBookService = RepeaterBookService()
-    
+
+    private struct RepeaterMatches: Identifiable {
+        let id = UUID()
+        let callsign: String
+        let results: [RepeaterResult]
+    }
+
     init(channel: Channel, viewModel: ChannelViewModel) {
         self.channel = channel
         self.viewModel = viewModel
@@ -110,7 +113,10 @@ struct ChannelDetailView: View {
         } message: {
             Text("You have unsaved changes.")
         }
-        .onChange(of: name) { _, _ in hasChanges = true }
+        .onChange(of: name) { _, _ in
+            hasChanges = true
+            lookupError = nil
+        }
         .onChange(of: rxFreq) { _, _ in hasChanges = true }
         .onChange(of: txFreq) { _, _ in hasChanges = true }
         .onChange(of: txMod) { _, _ in hasChanges = true }
@@ -123,6 +129,16 @@ struct ChannelDetailView: View {
         .onChange(of: rxSubAudio) { _, _ in hasChanges = true }
         .onChange(of: txSubAudio) { _, _ in hasChanges = true }
         .task { await loadFrequencyRanges() }
+        .onDisappear {
+            lookupTask?.cancel()
+            lookupTask = nil
+        }
+        .sheet(item: $repeaterMatches) { matches in
+            RepeaterMatchPicker(callsign: matches.callsign, results: matches.results) { result in
+                applyRepeater(result)
+                repeaterMatches = nil
+            }
+        }
     }
     
     private var basicInfoSection: some View {
@@ -137,7 +153,6 @@ struct ChannelDetailView: View {
                         if newValue.count > 10 {
                             name = String(newValue.prefix(10))
                         }
-                        checkForAutofill(callsign: newValue)
                     }
                     .submitLabel(.done)
                     .onSubmit {
@@ -145,18 +160,23 @@ struct ChannelDetailView: View {
                     }
             }
             
-            if showAutofillPrompt && !isAutofilling {
-                autofillPrompt
+            if lookupTask != nil {
+                ProgressView("Looking up repeater…")
+            } else if let callsign = RepeaterBookService.normalizedCallsign(name), RepeaterBookService.shared.canLookup {
+                Button("Look Up \(callsign) on RepeaterBook", systemImage: "magnifyingglass") {
+                    lookupRepeaters(callsign)
+                }
             }
-            
-            if isAutofilling {
-                autofillLoading
+            if let lookupError {
+                Label(lookupError, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
-            
-            if let error = autofillError {
-                autofillErrorView(error)
+            if let selectedRepeater {
+                Link("Data courtesy of RepeaterBook.com.", destination: selectedRepeater.attributionURL)
+                    .font(.footnote)
             }
-            
+
             HStack {
                 Text("RX Frequency")
                 Spacer()
@@ -225,49 +245,6 @@ struct ChannelDetailView: View {
         }
     }
     
-    private var autofillPrompt: some View {
-        HStack {
-            Image(systemName: "wand.and.stars")
-                .foregroundColor(.blue)
-            Text("Autofill from RepeaterBook?")
-                .font(.caption)
-            Spacer()
-            Button("Yes") {
-                autofillFromRepeaterBook()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            Button("No") {
-                showAutofillPrompt = false
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(.vertical, 4)
-    }
-    
-    private var autofillLoading: some View {
-        HStack {
-            ProgressView()
-                .scaleEffect(0.8)
-            Text("Fetching repeater details...")
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .padding(.vertical, 4)
-    }
-    
-    private func autofillErrorView(_ error: String) -> some View {
-        HStack {
-            Image(systemName: "exclamationmark.triangle")
-                .foregroundColor(.orange)
-            Text(error)
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .padding(.vertical, 4)
-    }
-    
     private var ctcssFrequencies: [Double] {
         [
             67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8, 97.4, 100.0,
@@ -304,7 +281,7 @@ struct ChannelDetailView: View {
             channelID: channel.channelID,
             txMod: txMod,
             txFreq: tx,
-            rxMod: txMod == channel.txMod ? channel.rxMod : txMod,
+            rxMod: txMod == channel.txMod && selectedRepeater == nil ? channel.rxMod : txMod,
             rxFreq: rx,
             txSubAudio: txSubAudio,
             rxSubAudio: rxSubAudio,
@@ -344,102 +321,109 @@ struct ChannelDetailView: View {
         hasChanges = false
     }
     
-    private func checkForAutofill(callsign: String) {
-        let isEmptyChannel = channel.rxFreq == 0.0 && channel.txFreq == 0.0
-        let isValidCallsign = isValidCallsignFormat(callsign)
-        let hasInternet = networkMonitor.isConnected
-        
-        if isEmptyChannel && isValidCallsign && hasInternet && !showAutofillPrompt {
-            showAutofillPrompt = true
-            autofillError = nil
-        } else if !isValidCallsign || !hasInternet {
-            showAutofillPrompt = false
-        }
+    private nonisolated static func frequencyText(_ value: Double) -> String {
+        String(format: "%.6f", value)
     }
-    
-    private func isValidCallsignFormat(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespaces).uppercased()
-        guard trimmed.count >= 3 && trimmed.count <= 7 else { return false }
-        
-        let alphanumeric = CharacterSet.alphanumerics
-        guard trimmed.unicodeScalars.allSatisfy({ alphanumeric.contains($0) }) else { return false }
-        
-        let firstChar = trimmed.first!
-        return firstChar.isLetter || firstChar.isNumber
-    }
-    
-    private func autofillFromRepeaterBook() {
-        guard networkMonitor.isConnected else {
-            autofillError = "No internet connection"
-            showAutofillPrompt = false
-            return
-        }
-        
-        let callsign = name.trimmingCharacters(in: .whitespaces).uppercased()
-        guard isValidCallsignFormat(callsign) else {
-            autofillError = "Invalid callsign format"
-            showAutofillPrompt = false
-            return
-        }
-        
-        isAutofilling = true
-        showAutofillPrompt = false
-        autofillError = nil
-        
-        Task {
+
+    private func lookupRepeaters(_ callsign: String) {
+        nameFieldFocused = false
+        lookupError = nil
+        lookupTask = Task {
+            defer { if !Task.isCancelled { lookupTask = nil } }
             do {
-                let results = try await repeaterBookService.searchByCallsign(callsign)
-                
-                await MainActor.run {
-                    isAutofilling = false
-                    
-                    let compatibleResults = results.filter { result in
-                        guard let rx = result.frequencyMHz else { return false }
-                        var candidate = channel
-                        candidate.rxFreq = rx
-                        candidate.txFreq = result.inputFreqMHz ?? rx
-                        candidate.rxMod = .fm
-                        candidate.txMod = .fm
-                        candidate.txDisable = txDisable
-                        return ChannelFrequencyValidator.issues(for: candidate, ranges: frequencyRanges).isEmpty
-                    }
-                    guard let firstResult = compatibleResults.first else {
-                        autofillError = results.isEmpty ? "No repeater found for \(callsign)" : "No compatible repeater frequencies found for this radio."
-                        return
-                    }
-                    
-                    if let rxFreqMHz = firstResult.frequencyMHz {
-                        rxFreq = String(format: "%.5f", rxFreqMHz)
-                    }
-                    
-                    if let txFreqMHz = firstResult.inputFreqMHz {
-                        txFreq = String(format: "%.5f", txFreqMHz)
-                    } else if let rxFreqMHz = firstResult.frequencyMHz {
-                        txFreq = String(format: "%.5f", rxFreqMHz)
-                    }
-                    
-                    if let subAudio = firstResult.subAudio {
-                        rxSubAudio = subAudio
-                        txSubAudio = subAudio
-                    }
-                    
-                    txMod = .fm
-                    bandwidth = .wide
-                    txPowerHigh = true
-                    
-                    if name.isEmpty || name == callsign {
-                        name = callsign
-                    }
-                    
-                    if compatibleResults.count > 1 {
-                        autofillError = "Found \(compatibleResults.count) compatible repeaters, using first result"
-                    }
-                    hasChanges = true
+                let results = try await RepeaterBookService.shared.searchByCallsign(callsign)
+                guard !Task.isCancelled, RepeaterBookService.normalizedCallsign(name) == callsign else { return }
+                let compatible = results.filter { repeaterDraft($0) != nil }
+                guard !compatible.isEmpty else {
+                    lookupError = results.isEmpty
+                        ? "No analog repeater found for \(callsign)."
+                        : "No matches use frequencies supported by this radio."
+                    return
                 }
+                repeaterMatches = RepeaterMatches(callsign: callsign, results: compatible)
             } catch {
-                await MainActor.run {
-                    isAutofilling = false
-                    autofillError = "Failed to fetch: \(error.localizedDescription)"
+                guard !Task.isCancelled, RepeaterBookService.normalizedCallsign(name) == callsign else { return }
+                lookupError = error.localizedDescription
+            }
+        }
+    }
+
+    private func repeaterDraft(_ result: RepeaterResult) -> Channel? {
+        guard let receive = result.frequencyMHz else { return nil }
+        var draft = channel
+        draft.rxFreq = receive
+        draft.txFreq = result.inputFreqMHz ?? receive
+        draft.rxMod = .fm
+        draft.txMod = .fm
+        draft.txDisable = txDisable || result.inputFreqMHz == nil
+        draft.rxSubAudio = result.receiveTone
+        draft.txSubAudio = result.subAudio
+        return ChannelFrequencyValidator.issues(for: draft, ranges: frequencyRanges).isEmpty ? draft : nil
+    }
+
+    private func applyRepeater(_ result: RepeaterResult) {
+        guard let draft = repeaterDraft(result) else {
+            lookupError = "This repeater uses frequencies outside the radio’s supported range."
+            return
+        }
+        rxFreq = Self.frequencyText(draft.rxFreq)
+        txFreq = Self.frequencyText(draft.txFreq)
+        txMod = draft.txMod
+        txDisable = draft.txDisable
+        rxSubAudio = draft.rxSubAudio
+        txSubAudio = draft.txSubAudio
+        selectedRepeater = result
+        hasChanges = true
+    }
+}
+
+private struct RepeaterMatchPicker: View {
+    let callsign: String
+    let results: [RepeaterResult]
+    let select: (RepeaterResult) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(results.indices, id: \.self) { index in
+                        let result = results[index]
+                        Button {
+                            select(result)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(result.location.isEmpty ? "Location unavailable" : result.location)
+                                    .font(.headline)
+                                if let siteName = result.siteName {
+                                    Text(siteName).foregroundStyle(.secondary)
+                                }
+                                if let receive = result.frequencyMHz {
+                                    Text("RX \(receive, format: .number.precision(.fractionLength(4...6))) MHz · \(ChannelTone.label(result.receiveTone))")
+                                        .font(.subheadline.monospacedDigit())
+                                }
+                                if let transmit = result.inputFreqMHz {
+                                    Text("TX \(transmit, format: .number.precision(.fractionLength(4...6))) MHz · \(ChannelTone.label(result.subAudio))")
+                                        .font(.subheadline.monospacedDigit())
+                                } else {
+                                    Text("Receive only").font(.subheadline)
+                                }
+                            }
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                } footer: {
+                    Link("Data courtesy of RepeaterBook.com.", destination: ChirpChannelImporter.repeaterBookURL)
+                }
+            }
+            .navigationTitle(callsign)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
                 }
             }
         }

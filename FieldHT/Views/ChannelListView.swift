@@ -27,6 +27,8 @@ struct ChannelListView: View {
     @State private var showDocumentImportPreview = false
     @State private var importStatusMessage = "Analyzing\u{2026}"
     @State private var isDocumentImporting = false
+    @State private var reviewedPlan: ChannelPlanReview?
+    @State private var showRepeaterImportPicker = false
 
     private let maxRetries = 3
     
@@ -78,6 +80,16 @@ struct ChannelListView: View {
 
                         Button(action: { showDocumentImportPicker = true }) {
                             Label("Import from Document", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .disabled(isHydrating || isImporting || isDocumentImporting)
+
+                        Menu {
+                            Link("Search on RepeaterBook", destination: ChirpChannelImporter.repeaterBookURL)
+                            Link("How to Export CHIRP CSV",
+                                 destination: URL(string: "https://www.repeaterbook.com/wiki/doku.php?id=chirp")!)
+                            Button("Import RepeaterBook CHIRP CSV") { showRepeaterImportPicker = true }
+                        } label: {
+                            Label("Find Repeaters", systemImage: "antenna.radiowaves.left.and.right")
                         }
                         .disabled(isHydrating || isImporting || isDocumentImporting)
 
@@ -246,6 +258,21 @@ struct ChannelListView: View {
         ) { result in
             Task { await handleDocumentImport(result: result) }
         }
+        .fileImporter(
+            isPresented: $showRepeaterImportPicker,
+            allowedContentTypes: [.commaSeparatedText, .plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            Task { await handleImport(result: result, fromRepeaterBook: true) }
+        }
+        .sheet(item: $reviewedPlan) { review in
+            NavigationStack {
+                ReviewedChannelPlanView(review: review) { writes in
+                    reviewedPlan = nil
+                    Task { await commitReviewedChannels(writes, review: review) }
+                }
+            }
+        }
         .sheet(isPresented: $showDocumentImportPreview) {
             AIImportPreviewSheet(channels: importedDocumentChannels, onImport: { channels in
                 Task { await commitChannels(channels) }
@@ -359,7 +386,7 @@ struct ChannelListView: View {
     
     // MARK: - CSV Import
 
-    private func handleImport(result: Result<[URL], Error>) async {
+    private func handleImport(result: Result<[URL], Error>, fromRepeaterBook: Bool = false) async {
         await MainActor.run {
             isImporting = true
             importError = nil
@@ -384,6 +411,16 @@ struct ChannelListView: View {
             defer { fileURL.stopAccessingSecurityScopedResource() }
 
             let csvString = try String(contentsOf: fileURL, encoding: .utf8)
+            if let plan = try ChirpChannelImporter.parse(csvString) {
+                reviewedPlan = try await prepareChannelPlanReview(
+                    plan, attribution: fromRepeaterBook ? "Data courtesy of RepeaterBook.com" : nil
+                )
+                isImporting = false
+                return
+            }
+            guard !fromRepeaterBook else {
+                throw CSVImportError.invalidFormat("Choose CHIRP from the Export menu on RepeaterBook.")
+            }
             let channels = try parseCSV(csvString)
 
             // Limit to 30 channels
@@ -423,6 +460,13 @@ struct ChannelListView: View {
                 return
             }
             defer { fileURL.stopAccessingSecurityScopedResource() }
+            if fileURL.pathExtension.lowercased() == "csv",
+               let csv = try? String(contentsOf: fileURL, encoding: .utf8),
+               let plan = try ChirpChannelImporter.parse(csv) {
+                reviewedPlan = try await prepareChannelPlanReview(plan)
+                isDocumentImporting = false
+                return
+            }
             let channels = try await AIChannelImporter.parse(url: fileURL) { msg in
                 Task { @MainActor in importStatusMessage = msg }
             }
@@ -438,6 +482,52 @@ struct ChannelListView: View {
             await MainActor.run {
                 isDocumentImporting = false
                 importError = "Document import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func prepareChannelPlanReview(_ plan: ChannelPlan, attribution: String? = nil) async throws -> ChannelPlanReview {
+        guard let controller = radioManager.radioController, controller.isConnected else {
+            throw ChannelPlanError.invalid("Connect to your radio to review the target memory group.")
+        }
+        let region = controller.status.currRegion
+        let slotCount = min(30, controller.deviceInfo.channelCount)
+        var slots = controller.channels(forRegion: region).filter { (0..<slotCount).contains($0.channelID) }
+        if slots.count < slotCount {
+            _ = try await controller.hydrateChannels(refreshRegionNames: false)
+            slots = controller.channels(forRegion: region).filter { (0..<slotCount).contains($0.channelID) }
+        }
+        if controller.frequencyRanges == nil, controller.deviceInfo.frequencyRangeCount > 0 {
+            _ = try await controller.getFrequencyRanges()
+        }
+        guard radioManager.radioController === controller, controller.isConnected, controller.status.currRegion == region else {
+            throw ChannelPlanError.radioChanged
+        }
+        let groupName = controller.regionNames.indices.contains(region) ? controller.regionNames[region] : "Group \(region + 1)"
+        return ChannelPlanReview(plan: plan, controller: controller, region: region, groupName: groupName,
+                                 slots: slots, ranges: controller.frequencyRanges, attribution: attribution)
+    }
+
+    private func commitReviewedChannels(_ writes: [ReviewedChannelWrite], review: ChannelPlanReview) async {
+        guard !isImporting, !viewModel.isSaving else { return }
+        guard radioManager.radioController === review.controller else {
+            importError = ChannelPlanError.radioChanged.localizedDescription
+            return
+        }
+
+        isImporting = true
+        importError = nil
+        defer {
+            viewModel.loadChannels()
+            isImporting = false
+        }
+
+        do {
+            try await review.controller.writeReviewedChannels(writes, inRegion: review.region)
+        } catch {
+            importError = error.localizedDescription
+            if review.controller.isConnected {
+                _ = try? await review.controller.hydrateChannels(refreshRegionNames: false)
             }
         }
     }
