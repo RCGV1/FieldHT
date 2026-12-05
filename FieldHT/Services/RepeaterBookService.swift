@@ -109,6 +109,12 @@ final class RepeaterBookService {
         return callsign
     }
 
+    nonisolated static func callsign(inChannelName name: String) -> String? {
+        let words = name.split { $0.isWhitespace || $0 == "_" || $0 == "-" }
+        let callsigns = Set(words.compactMap { normalizedCallsign(String($0)) })
+        return callsigns.count == 1 ? callsigns.first : nil
+    }
+
     var canLookup: Bool { token != nil }
 
     func searchByCallsign(_ text: String) async throws -> [RepeaterResult] {

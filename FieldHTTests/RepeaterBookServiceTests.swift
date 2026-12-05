@@ -7,6 +7,16 @@ final class RepeaterBookServiceTests: XCTestCase {
         super.tearDown()
     }
 
+    func testExtractsOneCompleteCallsignFromChannelName() {
+        XCTAssertEqual(RepeaterBookService.callsign(inChannelName: "W1AW_MAIN"), "W1AW")
+        XCTAssertEqual(RepeaterBookService.callsign(inChannelName: "K6BJ VHF"), "K6BJ")
+        XCTAssertEqual(RepeaterBookService.callsign(inChannelName: "VHF-k6bj"), "K6BJ")
+        XCTAssertEqual(RepeaterBookService.callsign(inChannelName: " W1AW "), "W1AW")
+        XCTAssertNil(RepeaterBookService.callsign(inChannelName: "W1AW_K6BJ"))
+        XCTAssertNil(RepeaterBookService.callsign(inChannelName: "W1AWMAIN"))
+        XCTAssertNil(RepeaterBookService.callsign(inChannelName: "LOCAL VHF"))
+    }
+
     func testRequestUsesExactRegisteredUserAgentAndAnalogCallsignScope() async throws {
         MockRepeaterBookProtocol.requestHandler = { request in
             let url = try XCTUnwrap(request.url)
@@ -66,7 +76,7 @@ final class RepeaterBookServiceTests: XCTestCase {
             throw URLError(.badServerResponse)
         }
 
-        for value in ["", "%", "W1AW%", "W1AW&city=Hartford", "W1AW\nK1ABC"] {
+        for value in ["", "%", "W1AW%", "W1AW&city=Hartford", "W1AW\nK1ABC", "W1AW_MAIN", "K6BJ VHF"] {
             do {
                 _ = try await service.searchByCallsign(value)
                 XCTFail("Expected invalid callsign error")

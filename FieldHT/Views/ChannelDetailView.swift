@@ -46,6 +46,10 @@ struct ChannelDetailView: View {
         let results: [RepeaterResult]
     }
 
+    private var lookupCallsign: String? {
+        RepeaterBookService.callsign(inChannelName: name)
+    }
+
     init(channel: Channel, viewModel: ChannelViewModel) {
         self.channel = channel
         self.viewModel = viewModel
@@ -162,7 +166,7 @@ struct ChannelDetailView: View {
             
             if lookupTask != nil {
                 ProgressView("Looking up repeater…")
-            } else if let callsign = RepeaterBookService.normalizedCallsign(name), RepeaterBookService.shared.canLookup {
+            } else if let callsign = lookupCallsign, RepeaterBookService.shared.canLookup {
                 Button("Look Up \(callsign) on RepeaterBook", systemImage: "magnifyingglass") {
                     lookupRepeaters(callsign)
                 }
@@ -332,7 +336,7 @@ struct ChannelDetailView: View {
             defer { if !Task.isCancelled { lookupTask = nil } }
             do {
                 let results = try await RepeaterBookService.shared.searchByCallsign(callsign)
-                guard !Task.isCancelled, RepeaterBookService.normalizedCallsign(name) == callsign else { return }
+                guard !Task.isCancelled, lookupCallsign == callsign else { return }
                 let compatible = results.filter { repeaterDraft($0) != nil }
                 guard !compatible.isEmpty else {
                     lookupError = results.isEmpty
@@ -342,7 +346,7 @@ struct ChannelDetailView: View {
                 }
                 repeaterMatches = RepeaterMatches(callsign: callsign, results: compatible)
             } catch {
-                guard !Task.isCancelled, RepeaterBookService.normalizedCallsign(name) == callsign else { return }
+                guard !Task.isCancelled, lookupCallsign == callsign else { return }
                 lookupError = error.localizedDescription
             }
         }
