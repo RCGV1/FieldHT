@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>FieldHTMac</string>
+    <key>CFBundleIdentifier</key><string>BenFaer.FieldHT.Mac</string>
+    <key>CFBundleName</key><string>FieldHT</string>
+    <key>CFBundleDisplayName</key><string>FieldHT</string>
+    <key>CFBundleIconFile</key><string>FieldHT</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSBluetoothAlwaysUsageDescription</key><string>FieldHT connects to your radio for channel control, audio and packet data.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key><string>FieldHT connects to your Bluetooth radio.</string>
+    <key>NSMicrophoneUsageDescription</key><string>FieldHT uses your microphone only when you start an audio transmission.</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright Benjamin Faershtein. Contains Apache-2.0 SBC components; see bundled licenses.</string>
+</dict></plist>

@@ -1,0 +1,6 @@
+SBC encoder and decoder from the Android Open Source Project (Apache-2.0).
+Source: https://android.googlesource.com/platform/system/bt/+/ea7ab70a711e642653dd5922b83aa04a53af9e0e/embdrv/sbc/
+Upstream source files retain their original copyright and license notices.
+FieldHT adds FieldHTSBC.c, include/FieldHTSBC.h, and compat/bt_target.h.
+The portable encoder maintains process-global filter state. FieldHT uses a
+single serialized audio pipeline and resets that state at each transmission.
