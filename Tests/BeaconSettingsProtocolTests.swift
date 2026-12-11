@@ -96,6 +96,25 @@ enum BeaconSettingsProtocolTests {
         )
         expectEqual(ProtocolEncoder.encodeBeaconSettings(legacy).count, 50, "legacy beacon settings retain their existing payload size")
 
+        do {
+            var payload = Data(extendedData.prefix(46))
+            payload[1] |= 0x01
+            payload[2] |= 0x01
+            var decoded = try ProtocolDecoder.decodeBeaconSettings(payload)
+            decoded.aprsCallsign = "N0CALL"
+            decoded.aprsSymbol = "A#"
+            let rewritten = ProtocolEncoder.encodeBeaconSettings(decoded)
+            expectEqual(rewritten.count, 46, "saving identity retains the original 46-byte layout")
+            expectEqual(rewritten[1] & 1, 1, "legacy base reserved bit survives")
+            expectEqual(rewritten[2] & 1, 1, "legacy packet reserved bit survives")
+            let confirmed = try ProtocolDecoder.decodeBeaconSettings(rewritten)
+            expectEqual(confirmed.aprsCallsign, "N0CALL", "legacy callsign round trips")
+            expectEqual(confirmed.aprsSymbol, "A#", "legacy alternate-table overlay round trips")
+        } catch {
+            failures += 1
+            fputs("FAIL: legacy settings did not round trip: \(error)\n", stderr)
+        }
+
         let aprsPath = "WIDE1-1,WIDE2-99,custom!"
         expectEqual(
             String(data: ProtocolEncoder.encodeAPRSPath(aprsPath), encoding: .utf8),

@@ -834,19 +834,21 @@ public class RadioController: ObservableObject {
     }
 
     /// Set beacon settings
-    public func setBeaconSettings(_ settings: BeaconSettings) async throws {
+    @discardableResult
+    public func setBeaconSettings(_ settings: BeaconSettings) async throws -> BeaconSettings {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
         guard state != nil else {
             throw RadioError.stateNotInitialized
         }
         
-        try await connection.setBeaconSettings(settings)
-        
-        await MainActor.run {
-            guard var currentState = self.state else { return }
-            currentState.beaconSettings = settings
-            self.state = currentState
-        }
+        let validated = try settings.validatedForWriting()
+        let current = try await connection.getBeaconSettings()
+        let expected = validated.preservingWireFormat(of: current)
+        try await connection.setBeaconSettings(expected)
+        let confirmed = try await connection.getBeaconSettings()
+        await MainActor.run { state?.beaconSettings = confirmed }
+        try expected.confirmReadback(confirmed)
+        return confirmed
     }
 
     public func getAPRSPath() async throws -> String {

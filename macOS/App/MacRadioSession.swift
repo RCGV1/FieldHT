@@ -43,7 +43,9 @@ final class MacRadioSession {
     }
     let audio: MacAudioEngine
     let firmware = MacFirmwareFlasher()
-    private let link: ClassicRadioTransport
+    private let link: any MacSessionTransport
+    private let offlineRadios: [PairedRadio]?
+    var isOffline: Bool { offlineRadios != nil }
     private let client: MacCommandClient
     private var connectionTask: Task<Void, Never>?
     private var channelTask: Task<Void, Never>?
@@ -59,11 +61,21 @@ final class MacRadioSession {
     private var doubleBeforeScan: Int?
     private var memorySelection = MemorySelection()
 
-    init() {
-        let link = ClassicRadioTransport()
+    convenience init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["FIELDHT_OFFLINE_FIXTURE"] == "1" {
+            self.init(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+            return
+        }
+        #endif
+        self.init(link: ClassicRadioTransport())
+    }
+
+    init(link: any MacSessionTransport, offlineRadios: [PairedRadio]? = nil) {
         self.link = link
+        self.offlineRadios = offlineRadios
         client = MacCommandClient(transport: link)
-        audio = MacAudioEngine(link: link)
+        audio = MacAudioEngine(link: link, offline: offlineRadios != nil)
         audio.canTransmit = { [weak self] in self?.canTransmit == true }
         client.onEvent = { [weak self] in self?.handleEvent($0) }
         client.onDisconnect = { [weak self] in self?.handleDisconnect($0) }
@@ -104,7 +116,7 @@ final class MacRadioSession {
                  transmitIssue: pttUnavailableReason)
     }
     private var transmissionAllowed: Bool {
-        guard connected, transmitArmed, let channel = activeChannel,
+        guard !isOffline, connected, transmitArmed, let channel = activeChannel,
               channel.txMod == .fm, !channel.txDisable, settings?.pttLock != true,
               status?.isScan != true, settings?.scan != true else { return false }
         return ChannelFrequencyValidator.issues(for: channel, ranges: frequencyRanges).isEmpty
@@ -115,6 +127,7 @@ final class MacRadioSession {
     }
 
     func refreshDevices() {
+        if let offlineRadios { radios = offlineRadios; return }
         Task { [weak self] in
             let discovered = await Task.detached(priority: .userInitiated) {
                 ClassicRadioTransport.pairedRadios()
@@ -165,8 +178,8 @@ final class MacRadioSession {
         memorySelection.remember(newSettings.channelB, region: newStatus.currRegion, side: .b)
         connectedName = radio.name; lastAddress = radio.id
         connected = true; connecting = false
-        connectionMessage = "Connected over Bluetooth Classic"
-        UserDefaults.standard.set(radio.id, forKey: "FieldHT.mac.lastRadioAddress")
+        connectionMessage = isOffline ? "Connected to offline command fixture" : "Connected over Bluetooth Classic"
+        if !isOffline { UserDefaults.standard.set(radio.id, forKey: "FieldHT.mac.lastRadioAddress") }
         record("Connected to \(radio.name) (firmware \(info.firmwareVersion)).")
         refreshChannels()
         for event in [EventType.htStatusChanged, .htSettingsChanged, .htChChanged, .dataRxd, .dataTxd] {
@@ -326,7 +339,7 @@ final class MacRadioSession {
             let current = try await self.client.request(.readSettings)
             let raw = try SettingsPatch.apply(to: current, update: update)
             _ = try await self.client.request(.writeSettings, body: raw)
-            self.settings = try ProtocolDecoder.decodeSettings(raw)
+            self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
             self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
         }
     }
@@ -439,6 +452,108 @@ final class MacRadioSession {
                 }
             }
         } catch { self.error = error.localizedDescription }
+    }
+
+    struct BulkPlan {
+        let address: String
+        let region: Int
+        let rows: [MacChannelRow]
+        let channels: [Channel]
+    }
+
+    func prepareBulkChannels(_ rows: [MacChannelRow]) async throws -> BulkPlan {
+        guard let address = connectedRadioAddress, !performingCommand, !loadingChannels,
+              !audio.enabled, !audio.preparing else {
+            throw MacRadioError.unsupported("Finish loading channels and turn off radio audio before programming.")
+        }
+        let session = epoch
+        let region = activeRegion
+        performingCommand = true
+        defer { if epoch == session { performingCommand = false } }
+        var drafts = [Channel]()
+        for row in rows {
+            try requireBulkGroup(region, session: session)
+            let (_, original) = try await readMemory(row.id)
+            try requireBulkGroup(region, session: session)
+            let channel = try row.applying(to: original)
+            try validateBulkChannel(channel)
+            drafts.append(channel)
+        }
+        return BulkPlan(address: address, region: region, rows: rows, channels: drafts)
+    }
+
+    func programBulkChannels(_ plan: BulkPlan, startingAt start: Int,
+                             shouldStop: () -> Bool, verified: () -> Void) async throws {
+        guard plan.address == connectedRadioAddress, plan.region == activeRegion else {
+            throw MacRadioError.unsupported("Reconnect to the same radio and select the original group before resuming.")
+        }
+        guard !performingCommand, !loadingChannels, !audio.enabled, !audio.preparing else {
+            throw MacRadioError.unsupported("Wait for channel loading to finish and turn off radio audio.")
+        }
+        let session = epoch
+        performingCommand = true
+        defer { if epoch == session { performingCommand = false } }
+        for row in plan.rows.dropFirst(start) {
+            if shouldStop() { return }
+            do {
+                try requireBulkGroup(plan.region, session: session)
+                let (raw, original) = try await readMemory(row.id)
+                let expected = try row.applying(to: original)
+                try validateBulkChannel(expected)
+                try requireBulkGroup(plan.region, session: session)
+                let payload = try MacChannelImport.patch(raw, from: original, to: expected)
+                if payload != raw { _ = try await client.request(.writeRFCh, body: payload) }
+                let (_, actual) = try await readMemory(row.id)
+                try requireBulkGroup(plan.region, session: session)
+                storeChannel(actual)
+                guard ProtocolEncoder.encodeChannel(actual) == ProtocolEncoder.encodeChannel(expected) else {
+                    throw MacRadioError.unsupported("Readback differed from the requested channel.")
+                }
+                verified()
+            } catch {
+                throw MacRadioError.unsupported("Slot \(row.id + 1). \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func requireBulkGroup(_ region: Int, session: UUID) throws {
+        guard connected, epoch == session, activeRegion == region else {
+            throw MacRadioError.unsupported("The connection or memory group changed.")
+        }
+    }
+
+    private func readMemory(_ id: Int) async throws -> (Data, Channel) {
+        let raw = try await client.request(.readRFCh, body: ProtocolEncoder.encodeReadChannel(id))
+        let channel = try ProtocolDecoder.decodeChannel(raw, supportsDMR: deviceInfo?.supportsDMR == true)
+        guard channel.channelID == id else { throw MacRadioError.invalidPacket }
+        return (raw, channel)
+    }
+
+    private func validateBulkChannel(_ channel: Channel) throws {
+        let issues = ChannelFrequencyValidator.issues(for: channel, ranges: frequencyRanges)
+        guard issues.isEmpty else {
+            throw MacRadioError.unsupported("Slot \(channel.channelID + 1). \(issues.joined(separator: " "))")
+        }
+    }
+
+    func readBeaconSettings() async throws -> BeaconSettings {
+        let session = epoch
+        guard connected else { throw MacRadioError.notConnected }
+        let settings = try await client.readBeaconSettings()
+        guard connected, epoch == session else { throw MacRadioError.notConnected }
+        return settings
+    }
+
+    func saveBeaconSettings(_ draft: BeaconSettings) async throws -> BeaconSettings {
+        guard connected, !performingCommand, !audio.transmitting, !audio.preparing else {
+            throw MacRadioError.unsupported("Finish the current radio operation before saving beacon settings.")
+        }
+        let session = epoch
+        performingCommand = true
+        defer { if epoch == session { performingCommand = false } }
+        let confirmed = try await client.writeBeaconSettings(draft)
+        guard connected, epoch == session else { throw MacRadioError.notConnected }
+        return confirmed
     }
 
     private func perform(_ operation: () async throws -> Void) async {

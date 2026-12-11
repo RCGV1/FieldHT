@@ -12,7 +12,7 @@ struct PairedRadio: Identifiable, Hashable, Sendable {
 }
 
 @MainActor
-final class ClassicRadioTransport: MacControlTransport, MacAudioTransport {
+final class ClassicRadioTransport: MacSessionTransport {
     private let io = RadioBluetoothIO()
     private var session = UUID()
     private var connecting = false

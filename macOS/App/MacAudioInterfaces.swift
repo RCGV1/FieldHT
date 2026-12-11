@@ -36,3 +36,10 @@ protocol MacAudioProcessing: AnyObject, Sendable {
     func finishRecording() async
     func reset()
 }
+
+@MainActor
+protocol MacSessionTransport: MacControlTransport, MacAudioTransport {
+    var supportsAudio: Bool { get }
+    func connect(address: String) async throws
+    func waitForPendingIO() async
+}

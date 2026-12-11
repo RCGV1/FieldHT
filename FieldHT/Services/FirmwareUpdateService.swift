@@ -73,7 +73,7 @@ public struct FirmwareUpdateService {
         let firmware = try protobufFields(descriptor.bytes)
         guard let versionField = firmware.first(where: { $0.number == 1 && $0.wire == 0 }),
               let version = Int(exactly: versionField.value), version > 0 else { throw FirmwareCheckError.invalidResponse }
-        let notesBytes = firmware.first(where: { $0.number == 4 && $0.wire == 2 })?.bytes ?? []
+        let notesBytes: [UInt8] = firmware.first(where: { $0.number == 4 && $0.wire == 2 })?.bytes ?? []
         guard let notes = String(bytes: notesBytes, encoding: .utf8) else { throw FirmwareCheckError.invalidResponse }
         let timestamp = firmware.first(where: { $0.number == 5 && $0.wire == 0 })?.value ?? 0
         return RadioFirmwareUpdate(version: version, releaseNotes: notes, releaseDate: timestamp == 0 ? nil : Date(timeIntervalSince1970: Double(timestamp)))

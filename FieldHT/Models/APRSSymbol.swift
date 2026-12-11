@@ -5,15 +5,15 @@
 
 import Foundation
 
-struct APRSSymbol: Identifiable, Equatable {
+public struct APRSSymbol: Identifiable, Equatable {
     /// The 2-character APRS symbol code stored on the radio (e.g. "/>")
-    let code: String
+    public let code: String
     /// Image filename base (without .png) inside APRSSymbols bundle folder (e.g. "MV")
-    let tocall: String
+    public let tocall: String
     /// Human-readable description
-    let description: String
+    public let description: String
 
-    var id: String { code }
+    public var id: String { code }
 }
 
 // MARK: - Bundle image loading
@@ -27,11 +27,11 @@ extension APRSSymbol {
 // MARK: - Full symbol table
 extension APRSSymbol {
     /// Parse a 2-char APRS symbol string to its APRSSymbol, or nil if unknown.
-    static func symbol(for code: String) -> APRSSymbol? {
+    public static func symbol(for code: String) -> APRSSymbol? {
         all.first { $0.code == code }
     }
 
-    static let all: [APRSSymbol] = [
+    public static let all: [APRSSymbol] = [
         // ── Primary table (/) ─────────────────────────────────────────────
         APRSSymbol(code: "/!", tocall: "BB", description: "Police station"),
         APRSSymbol(code: "/#", tocall: "BD", description: "Digipeater"),

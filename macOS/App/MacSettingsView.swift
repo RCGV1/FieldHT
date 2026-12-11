@@ -4,6 +4,7 @@ import FieldHTProtocol
 struct MacSettingsView: View {
     @Bindable var session: MacRadioSession
     let onConnect: () -> Void
+    @State private var showBeacon = false
     var body: some View {
         if session.connected, session.settings != nil {
             Form {
@@ -69,6 +70,10 @@ struct MacSettingsView: View {
                         }
                     } label: { Label("Display", systemImage: "display") }
                 }
+                Section("Packet") {
+                    Button("APRS & Beacon", systemImage: "location.circle") { showBeacon = true }
+                    Toggle("Enable KISS TNC", isOn: boolean(\.kissEnabled))
+                }
                 Section {
                     DisclosureGroup {
                         Toggle("Audio Relay", isOn: boolean(\.autoRelayEn))
@@ -81,6 +86,7 @@ struct MacSettingsView: View {
                 }
             }
             .formStyle(.grouped)
+            .sheet(isPresented: $showBeacon) { MacBeaconSettingsView(session: session) }
             .disabled(session.performingCommand || session.audio.transmitting || session.audio.preparing)
             .overlay(alignment: .topTrailing) {
                 if session.performingCommand { ProgressView().controlSize(.small).padding() }

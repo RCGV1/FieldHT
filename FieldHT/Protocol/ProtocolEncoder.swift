@@ -64,19 +64,25 @@ public struct ProtocolEncoder {
         stream.writeBool(channel.mute)
         stream.writeInt(0, bitCount: 4) // pad
         
-        // Name (10 bytes, null-padded)
-        var nameData = channel.name.data(using: .utf8) ?? Data()
-        if nameData.count > 10 {
-            nameData = nameData.prefix(10)
-        }
-        while nameData.count < 10 {
-            nameData.append(0)
-        }
+        var nameData = Data(channelNameForWire(channel.name).utf8)
+        nameData.append(contentsOf: repeatElement(0, count: 10 - nameData.count))
         stream.writeBytes(nameData)
-        
+
         return stream.toData()
     }
     
+    public static func channelNameForWire(_ value: String) -> String {
+        var result = ""
+        var remaining = 10
+        for character in value {
+            let bytes = String(character).utf8
+            guard !bytes.contains(0), bytes.count <= remaining else { break }
+            result.append(character)
+            remaining -= bytes.count
+        }
+        return result
+    }
+
     public static func encodeSubAudioValue(_ subAudio: SubAudio?) -> UInt16 {
         guard let subAudio else { return 0 }
         switch subAudio {
@@ -350,7 +356,7 @@ public struct ProtocolEncoder {
     
     public static func encodeBeaconSettings(_ settings: BeaconSettings) -> Data {
         let canonicalPayload = encodeCanonicalBeaconSettings(settings)
-        guard let rawPayload = settings.rawProtocolPayload, rawPayload.count >= 50 else {
+        guard let rawPayload = settings.rawProtocolPayload, rawPayload.count >= 46 else {
             return canonicalPayload
         }
 
@@ -446,7 +452,8 @@ public struct ProtocolEncoder {
         }
 
         var mergedStream = BitStream(data: rawPayload)
-        let baseKnownRanges = [0..<15, 16..<23, 24..<400]
+        let baseEnd = rawPayload.count >= 50 ? 400 : 368
+        let baseKnownRanges = [0..<15, 16..<23, 24..<baseEnd]
         for range in baseKnownRanges {
             guard range.upperBound <= canonicalBits.count,
                   mergedStream.replaceBits(Array(canonicalBits[range]), at: range.lowerBound) else {

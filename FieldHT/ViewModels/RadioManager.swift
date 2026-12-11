@@ -1447,11 +1447,12 @@ public class RadioManager: ObservableObject {
     }
 
     /// Set beacon settings on radio
-    public func setBeaconSettings(_ settings: BeaconSettings) async throws {
+    @discardableResult
+    public func setBeaconSettings(_ settings: BeaconSettings) async throws -> BeaconSettings {
         guard let controller = radioController else {
             throw RadioError.stateNotInitialized
         }
-        try await controller.setBeaconSettings(settings)
+        return try await controller.setBeaconSettings(settings)
     }
 
     public func setDigitalSignalEnabled(_ isEnabled: Bool) async throws {

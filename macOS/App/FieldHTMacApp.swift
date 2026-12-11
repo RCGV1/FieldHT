@@ -31,16 +31,15 @@ struct FieldHTMacApp: App {
 
     var body: some Scene {
         Window("FieldHT", id: "radio") {
-            MacWorkspaceView(session: session, page: $page)
-                .onAppear { delegate.session = session }
-                .onDisappear { session.audio.stopTransmitting(); session.transmitArmed = false }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                    session.audio.stopTransmitting()
-                    session.transmitArmed = false
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in
-                    session.audio.stopTransmitting(); session.transmitArmed = false
-                }
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["FIELDHT_LOCAL_SIMULATOR"] == "1" {
+                LocalSimulatorView()
+            } else {
+                radioWorkspace
+            }
+            #else
+            radioWorkspace
+            #endif
         }
         .defaultSize(width: 1120, height: 760)
         .commands {
@@ -64,4 +63,17 @@ struct FieldHTMacApp: App {
             }
         }
     }
+    private var radioWorkspace: some View {
+        MacWorkspaceView(session: session, page: $page)
+            .onAppear { delegate.session = session }
+            .onDisappear { session.audio.stopTransmitting(); session.transmitArmed = false }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                session.audio.stopTransmitting()
+                session.transmitArmed = false
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in
+                session.audio.stopTransmitting(); session.transmitArmed = false
+            }
+    }
+
 }

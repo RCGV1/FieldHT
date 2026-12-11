@@ -58,7 +58,12 @@ struct MacWorkspaceView: View {
                 case .settings: MacSettingsView(session: session, onConnect: { page = .connection })
                 case .audio: MacAudioConsoleView(session: session, onConnect: { page = .connection })
                 case .digital: MacDigitalView(session: session)
-                case .firmware: MacFirmwareUpdateView(session: session)
+                case .firmware:
+                    if session.isOffline {
+                        ContentUnavailableView("Offline Radio Fixture", systemImage: "cpu")
+                    } else {
+                        MacFirmwareUpdateView(session: session)
+                    }
                 case .activity: MacActivityView(session: session)
                 }
             }
@@ -110,7 +115,7 @@ private struct MacGlobalStatus: View {
 private struct MacConnectionView: View {
     @Bindable var session: MacRadioSession
     @State private var showAllDevices = false
-    private var visibleRadios: [PairedRadio] { session.radios.filter { showAllDevices || $0.isLikelyRadio } }
+    private var visibleRadios: [PairedRadio] { session.radios.filter { session.isOffline || showAllDevices || $0.isLikelyRadio } }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -141,14 +146,18 @@ private struct MacConnectionView: View {
                         Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
                     }
                     Toggle("Reconnect Automatically", isOn: $session.autoReconnect)
-                    Text("Automatic attempts stop after three failures. Cancel stops this session without forgetting your Mac's Bluetooth pairing.")
+                    Text(session.isOffline
+                         ? "This in-process peer lets you test settings and channel programming."
+                         : "Automatic attempts stop after three failures. Cancel stops this session without forgetting your Mac's Bluetooth pairing.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Paired Radios").font(.headline)
+                Text(session.isOffline ? "Offline Radio Fixture" : "Paired Radios").font(.headline)
                 MacPanel {
                     HStack {
-                        Button("Bluetooth Settings...", systemImage: "gearshape") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
+                        if !session.isOffline {
+                            Button("Bluetooth Settings...", systemImage: "gearshape") {
+                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
+                            }
                         }
                         Button("Refresh", systemImage: "arrow.clockwise") { session.refreshDevices() }
                         Spacer()
@@ -193,6 +202,7 @@ struct MacChannelTableView: View {
     @Bindable var session: MacRadioSession
     @State private var selected: Int?
     @State private var search = ""
+    @State private var showBulk = false
     private var rows: [Channel] {
         session.memoryChannels.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || String($0.channelID + 1).contains(search) }
     }
@@ -203,6 +213,8 @@ struct MacChannelTableView: View {
                     TextField("Find a channel", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 300)
                     Spacer()
                     if session.loadingChannels { ProgressView().controlSize(.small) }
+                    Button("Bulk Channels…", systemImage: "square.stack") { showBulk = true }
+                        .disabled(session.loadingChannels || session.performingCommand || session.audio.enabled || session.audio.preparing)
                     Button("Refresh Channels", systemImage: "arrow.clockwise") { session.refreshChannels() }
                         .disabled(session.loadingChannels || session.audio.enabled)
                     Button(session.settings?.scan == true ? "Stop Scan" : "Start Scan") {
@@ -227,6 +239,7 @@ struct MacChannelTableView: View {
                         .font(.caption).foregroundStyle(.secondary).padding(.bottom)
                 }
             }
+            .sheet(isPresented: $showBulk) { MacBulkChannelsView(session: session) }
         } else {
             ContentUnavailableView("Connect a radio", systemImage: "radio", description: Text("Choose a paired radio in Connection to load its channels."))
         }

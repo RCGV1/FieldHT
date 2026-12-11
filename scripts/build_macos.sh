@@ -25,6 +25,12 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Licenses/SBC"
 cp "$binary_dir/FieldHTMac" "$bundle/Contents/MacOS/FieldHTMac"
 cp macOS/Resources/Info.plist "$bundle/Contents/Info.plist"
 cp ThirdParty/SBC/LICENSE ThirdParty/SBC/NOTICE "$bundle/Contents/Resources/Licenses/SBC/"
+aprs_bundle="$(find "$binary_dir" -maxdepth 1 -type d -name '*_FieldHTAPRSUI.bundle' -print -quit)"
+if [[ -z "$aprs_bundle" ]]; then
+    printf 'The APRS symbol resource bundle is missing.\n' >&2
+    exit 1
+fi
+ditto "$aprs_bundle" "$bundle/Contents/Resources/$(basename "$aprs_bundle")"
 iconset="$scratch/FieldHT.iconset"
 mkdir -p "$iconset"
 icon_source="FieldHT/Assets.xcassets/AppIcon.appiconset/Icon-iOS-Default-1024x1024@1x.png"

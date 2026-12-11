@@ -14,6 +14,9 @@ struct BeaconSettingsView: View {
     @State private var isSaving = false
     @State private var settings: BeaconSettings?
     @State private var loadError: String?
+    @State private var saveFeedback: String?
+    @State private var saveFailed = false
+    @State private var savedPath: String?
     
     // Binding states
     @State private var isDigitalModeEnabled = true
@@ -22,7 +25,7 @@ struct BeaconSettingsView: View {
     @State private var beaconTransmitChannel: Int?
     @State private var kissTNCEnabled = false
     @State private var aprsCallsign: String = ""
-    @State private var aprsSSID: Int = 0
+    @State private var aprsSSID = "0"
     @State private var aprsSymbol: String = ""
     @State private var beaconMessage: String = ""
     @State private var aprsPath: String = ""
@@ -93,6 +96,9 @@ struct BeaconSettingsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if settings != nil {
+                if let saveFeedback {
+                    Section { Text(saveFeedback).foregroundStyle(.secondary) }
+                }
                 Section("Digital Mode") {
                     Toggle("Enable BSS / APRS", isOn: Binding(
                         get: { isDigitalModeEnabled },
@@ -132,7 +138,7 @@ struct BeaconSettingsView: View {
                     HStack {
                         Text("SSID")
                         Spacer()
-                        TextField("0-15", value: $aprsSSID, format: .number)
+                        TextField("0-15", text: $aprsSSID)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing)
                     }
@@ -255,6 +261,12 @@ struct BeaconSettingsView: View {
         .navigationTitle("APRS / Packet Beaconing")
         .scrollDismissesKeyboard(.interactively)
         .fieldHTKeyboardDismissal()
+        .disabled(isSaving)
+        .alert("Could Not Verify Save", isPresented: $saveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(saveFeedback ?? "")
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if isSaving {
@@ -298,9 +310,9 @@ struct BeaconSettingsView: View {
                     self.kissTNCEnabled = radioSettings.kissEnabled
                 }
                 self.aprsCallsign = currentSettings.aprsCallsign.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.aprsSSID = currentSettings.aprsSSID
+                self.aprsSSID = String(currentSettings.aprsSSID)
                 self.aprsSymbol = currentSettings.aprsSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.beaconMessage = currentSettings.beaconMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.beaconMessage = currentSettings.beaconMessage
                 self.shouldShareLocation = currentSettings.shouldShareLocation
                 self.pttReleaseSendLocation = currentSettings.pttReleaseSendLocation
                 self.pttReleaseSendIDInfo = currentSettings.pttReleaseSendIDInfo
@@ -330,6 +342,7 @@ struct BeaconSettingsView: View {
                 }
                 do {
                     self.aprsPath = try await radioManager.getAPRSPath()
+                    self.savedPath = self.aprsPath
                     self.supportsAPRSPath = true
                 } catch {
                     self.supportsAPRSPath = false
@@ -344,13 +357,21 @@ struct BeaconSettingsView: View {
     }
     
     private func saveSettings() {
-        guard var updatedSettings = settings else { return }
+        guard !isSaving, var updatedSettings = settings, let radio = radioManager.radioController else { return }
+        if packetFormat == .aprs {
+            guard let ssid = Int(aprsSSID), (0...15).contains(ssid) else {
+                saveFeedback = "Enter an SSID from 0 to 15."
+                saveFailed = true
+                return
+            }
+            updatedSettings.aprsCallsign = aprsCallsign
+            updatedSettings.aprsSSID = ssid
+            updatedSettings.aprsSymbol = aprsSymbol
+        }
         isSaving = true
+        saveFeedback = nil
         
         updatedSettings.packetFormat = packetFormat
-        updatedSettings.aprsCallsign = aprsCallsign
-        updatedSettings.aprsSSID = aprsSSID
-        updatedSettings.aprsSymbol = aprsSymbol
         updatedSettings.beaconMessage = beaconMessage
         
         let beaconingEnabled = shouldShareLocation || smartBeaconEnabled
@@ -375,23 +396,45 @@ struct BeaconSettingsView: View {
         }
         
         Task {
+            defer { isSaving = false }
             do {
-                try await radioManager.setBeaconSettings(updatedSettings)
-                try await radioManager.setAutoShareLocationChannel(beaconTransmitChannel)
-                try await radioManager.setKISSTNCEnabled(kissTNCEnabled)
+                let confirmed = try await radio.setBeaconSettings(updatedSettings)
+                settings = confirmed
+                packetFormat = confirmed.packetFormat
+                aprsCallsign = confirmed.aprsCallsign
+                aprsSSID = String(confirmed.aprsSSID)
+                aprsSymbol = confirmed.aprsSymbol
+                beaconMessage = confirmed.beaconMessage
+                if var general = radio.state?.settings,
+                   general.autoShareLocCh != beaconTransmitChannel || general.kissEnabled != kissTNCEnabled {
+                    general = try await radio.refreshSettings()
+                    general.autoShareLocCh = beaconTransmitChannel
+                    general.kissEnabled = kissTNCEnabled
+                    try await radio.setSettings(general)
+                    let actual = try await radio.refreshSettings()
+                    var unconfirmed: [String] = []
+                    if actual.autoShareLocCh != beaconTransmitChannel { unconfirmed.append("Transmit Channel") }
+                    if actual.kissEnabled != kissTNCEnabled { unconfirmed.append("KISS TNC") }
+                    guard unconfirmed.isEmpty else { throw BeaconSaveError.unconfirmed(unconfirmed) }
+                }
                 if didChangeDigitalMode {
-                    try await radioManager.setDigitalSignalEnabled(isDigitalModeEnabled)
+                    try await radio.setDigitalSignalEnabled(isDigitalModeEnabled)
                     didChangeDigitalMode = false
                 }
-                if supportsAPRSPath {
-                    try await radioManager.setAPRSPath(aprsPath)
+                if supportsAPRSPath, aprsPath != savedPath {
+                    let expected = ProtocolDecoder.decodeAPRSPath(ProtocolEncoder.encodeAPRSPath(aprsPath))
+                    try await radio.setAPRSPath(expected)
+                    let actual = try await radio.getAPRSPath()
+                    guard actual.uppercased() == expected.uppercased() else {
+                        throw BeaconSaveError.unconfirmed(["APRS Path"])
+                    }
+                    savedPath = actual
+                    aprsPath = actual
                 }
-                self.settings = updatedSettings
-                isSaving = false
+                saveFeedback = "Beacon readback verified."
             } catch {
-                print("Error saving beacon settings: \(error)")
-                self.loadError = error.localizedDescription
-                isSaving = false
+                saveFeedback = error.localizedDescription
+                saveFailed = true
             }
         }
     }

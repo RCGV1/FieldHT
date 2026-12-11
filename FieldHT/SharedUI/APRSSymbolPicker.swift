@@ -4,20 +4,33 @@
 //
 
 import SwiftUI
+#if SWIFT_PACKAGE
+import FieldHTProtocol
+#endif
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // MARK: - Row shown in the form (taps to open the picker sheet)
 
-struct APRSSymbolRow: View {
+public struct APRSSymbolRow: View {
     let selectedCode: String
     let onSelect: (APRSSymbol) -> Void
 
     @State private var showingPicker = false
 
+    public init(selectedCode: String, onSelect: @escaping (APRSSymbol) -> Void) {
+        self.selectedCode = selectedCode
+        self.onSelect = onSelect
+    }
+
     private var selectedSymbol: APRSSymbol? {
         APRSSymbol.symbol(for: selectedCode)
     }
 
-    var body: some View {
+    public var body: some View {
         Button {
             showingPicker = true
         } label: {
@@ -89,15 +102,30 @@ private struct APRSSymbolPickerSheet: View {
                 }
                 .padding()
             }
+            #if os(macOS)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                TextField("Search symbols", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+            }
+            #else
             .searchable(text: $searchText, prompt: "Search symbols")
+            #endif
             .navigationTitle("APRS Symbol")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
             }
         }
+        #if os(macOS)
+        .frame(width: 414, height: 530)
+        #endif
     }
 }
 
@@ -108,6 +136,14 @@ private struct APRSSymbolCell: View {
     let isSelected: Bool
     let onTap: () -> Void
 
+    private static var cellBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color(uiColor: .secondarySystemBackground)
+        #endif
+    }
+
     var body: some View {
         Button(action: onTap) {
             VStack(spacing: 4) {
@@ -115,7 +151,7 @@ private struct APRSSymbolCell: View {
                     .padding(6)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(isSelected ? Color.accentColor.opacity(0.15) : Color(.secondarySystemBackground))
+                            .fill(isSelected ? Color.accentColor.opacity(0.15) : Self.cellBackground)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
@@ -130,6 +166,8 @@ private struct APRSSymbolCell: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(symbol.description)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -140,19 +178,46 @@ struct APRSSymbolImage: View {
     let size: CGFloat
 
     var body: some View {
-        if let path = Bundle.main.path(forResource: tocall, ofType: "png"),
-           let uiImage = UIImage(contentsOfFile: path) {
-            Image(uiImage: uiImage)
+        if let image {
+            image
                 .resizable()
                 .interpolation(.medium)
                 .frame(width: size, height: size)
         } else {
-            // Fallback: show the tocall code as text
             Text(tocall)
                 .font(.system(size: size * 0.3, design: .monospaced))
                 .frame(width: size, height: size)
-                .background(Color(.tertiarySystemBackground))
+                .background(fallbackBackground)
                 .cornerRadius(4)
         }
+    }
+
+    private static let resourceBundle: Bundle = {
+        #if SWIFT_PACKAGE
+        if let url = Bundle.main.urls(forResourcesWithExtension: "bundle", subdirectory: nil)?
+            .first(where: { $0.lastPathComponent.hasSuffix("_FieldHTAPRSUI.bundle") }),
+           let packaged = Bundle(url: url) { return packaged }
+        if Bundle.main.bundleURL.pathExtension != "app" { return .module }
+        #endif
+        return .main
+    }()
+
+    private var image: Image? {
+        let bundle = Self.resourceBundle
+        guard let url = bundle.url(forResource: tocall, withExtension: "png", subdirectory: "APRSSymbols")
+            ?? bundle.url(forResource: tocall, withExtension: "png") else { return nil }
+        #if os(macOS)
+        return NSImage(contentsOf: url).map(Image.init(nsImage:))
+        #else
+        return UIImage(contentsOfFile: url.path).map(Image.init(uiImage:))
+        #endif
+    }
+
+    private var fallbackBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color(uiColor: .tertiarySystemBackground)
+        #endif
     }
 }

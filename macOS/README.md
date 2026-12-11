@@ -56,10 +56,11 @@ The display distinguishes microphone streaming from radio-confirmed TX.
 
 Use Test Microphone to check input levels and permission without connecting a
 radio. This test never sends audio over Bluetooth and stops after 60 seconds.
-The Mac's default input/output devices are selected in System Settings > Sound.
+Select a playback device in Audio > Receive Output. FieldHT remembers that
+selection and temporarily uses the system default if the device disappears.
+The microphone follows the Mac's system input selection.
 
-Audio uses the Mac's default sound devices. Microphone/file transmission is
-limited to 60 seconds. Command-period stops audio transmission. Leaving the app,
+Microphone/file transmission is limited to 60 seconds. Command-period stops audio transmission. Leaving the app,
 disconnecting or reconnecting disarms transmission. Reconnect stops after three
 failed attempts and can always be cancelled.
 
@@ -69,6 +70,29 @@ TNC acknowledgment means queued, not guaranteed RF delivery; transmission is
 confirmed separately when the radio reports it. Software AFSK interoperability
 and Bluetooth audio still require validation with each supported radio/firmware.
 This is not support for DMR, arbitrary RF modulation, XARA, DART or FT8.
+
+## Channel and Beacon Settings
+
+Use Radio > Bulk Channels to paste or import UTF-8 CSV with the columns
+`slot,rx,tx,name`. Slots start at 1 and frequencies are in MHz. Blank fields
+retain the current slot's values, and a new channel without a TX frequency is
+receive-only. Preview the rows before programming. The app reads back each
+written slot and can resume at the first unverified slot after a stop or
+connection failure. Fill Missing Names only proposes names for unnamed channels.
+
+Use Settings > APRS & Beacon to edit the callsign, SSID, message, symbol and
+timing. The icon picker uses the iPhone app's symbol library. Save and Verify
+reads the settings back and identifies fields the radio did not retain. The
+Packet section also provides access to KISS mode.
+
+## Local Testing
+
+In debug builds, `FIELDHT_OFFLINE_FIXTURE=1` enables an in-process command peer
+for channel and APRS workflows. Its state persists across reconnects in the
+same app process. `FIELDHT_LOCAL_SIMULATOR=1` opens the live firmware panel,
+which defaults to port 8770 and can be pointed at another local instance with
+`FIELDHT_LOCAL_SIMULATOR_PORT`. Use the panel for firmware display and keypad
+testing, and the command peer for channel and APRS operations.
 
 ## Protocol and Dependencies
 

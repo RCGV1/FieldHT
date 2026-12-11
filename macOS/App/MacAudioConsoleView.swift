@@ -146,7 +146,16 @@ struct MacAudioConsoleView: View {
             LabeledContent("Channel", value: session.activeChannel.map { $0.name.isEmpty ? "Channel \($0.channelID + 1)" : $0.name } ?? "No radio")
             LabeledContent("Receive", value: session.activeChannel.map { String(format: "%.5f MHz", $0.rxFreq) } ?? "--")
             LabeledContent("Radio signal", value: session.status.map { String(format: "%.0f%% RSSI", $0.rssi) } ?? "--")
-            LabeledContent("Output", value: "System default speakers")
+            if let routing = audio.outputRouting {
+                Picker("Receive Output", selection: Binding(get: { routing.selectedUID }, set: routing.select)) {
+                    Text("System Default").tag(nil as String?)
+                    ForEach(routing.devices) { device in Text(device.name).tag(Optional(device.id)) }
+                    if let selected = routing.selectedUID, routing.current == nil {
+                        Text("Saved Output (Disconnected)").tag(Optional(selected))
+                    }
+                }
+                LabeledContent("Current Output", value: routing.current?.name ?? "Unavailable")
+            }
             Text("Levels are before speaker volume. Mute does not stop recording.")
                 .font(.caption).foregroundStyle(.secondary)
         }.labeledContentStyle(AudioDetailStyle())

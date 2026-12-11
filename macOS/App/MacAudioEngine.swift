@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreAudio
 import Observation
 import FieldHTMacCore
 
@@ -10,6 +11,9 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
     private var framer = RadioAudioFramer()
     private let playback = AVAudioEngine()
     private let player = AVAudioPlayerNode()
+    private var hasOutputSelection = false
+    private var selectedOutput: AudioDeviceID?
+    private var outputAvailable: Bool { !hasOutputSelection || selectedOutput != nil }
     private var microphone: AVAudioEngine?
     private let format = AVAudioFormat(standardFormatWithSampleRate: 32_000, channels: 1)!
     private var microphoneConverter: AVAudioConverter?
@@ -57,19 +61,38 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
         }
     }
 
+    func setOutputDevice(_ device: AudioDeviceID?) {
+        queue.async {
+            self.hasOutputSelection = true
+            self.selectedOutput = device
+            self.flushPlayback()
+            self.playback.stop()
+            self.reportedReceiveError = false
+        }
+    }
+
     private func flushPlayback() {
         player.stop(); scheduledSamples = 0; statistics.bufferedSamples = 0
         playbackGeneration = UUID(); jitter.reset()
     }
 
     private func playPending(force: Bool = false) throws {
+        guard outputAvailable else { return }
         let chunks = jitter.drain(force: force)
         guard !chunks.isEmpty else { return }
         if scheduledSamples > 25_600 {
             statistics.discardedSamples += scheduledSamples
             player.stop(); scheduledSamples = 0; playbackGeneration = UUID()
         }
-        if !playback.isRunning { try playback.start() }
+        if !playback.isRunning {
+            if let selectedOutput {
+                guard let unit = playback.outputNode.audioUnit else {
+                    throw MacRadioError.unsupported("The receive output unit is unavailable.")
+                }
+                try MacAudioOutputRouting.bind(unit, to: selectedOutput)
+            }
+            try playback.start()
+        }
         player.volume = outputVolume
         for samples in chunks {
             scheduledSamples += samples.count
@@ -116,7 +139,7 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
                 statistics.lastAudioAt = ProcessInfo.processInfo.systemUptime
                 if let recordingID { recorder.append(samples, id: recordingID) }
                 do {
-                    if monitorEnabled {
+                    if monitorEnabled && outputAvailable {
                         let dropped = jitter.discardedSamples
                         jitter.append(samples)
                         statistics.discardedSamples += jitter.discardedSamples - dropped
@@ -329,6 +352,7 @@ final class MacAudioEngine {
     var canTransmit: (() -> Bool)?
     private let transport: MacAudioTransport
     private let worker: MacAudioProcessing?
+    private(set) var outputRouting: MacAudioOutputRouting?
     private let requestMicrophone: () async -> Bool
     private let microphoneTimeLimit: Duration
     private var transmitTask: Task<Void, Never>?
@@ -350,10 +374,17 @@ final class MacAudioEngine {
         (!transmitting || transmitKind == .microphone) && (!preparing || transmitKind == .microphone)
     }
 
-    convenience init(link: ClassicRadioTransport) {
-        self.init(transport: link, worker: try? AudioDSPWorker(), requestMicrophone: {
-            await MicrophoneAuthorization.shared.authorize()
+    convenience init(link: any MacAudioTransport, offline: Bool = false) {
+        let worker = try? AudioDSPWorker()
+        self.init(transport: link, worker: worker, requestMicrophone: {
+            guard !offline else { return false }
+            return await MicrophoneAuthorization.shared.authorize()
         })
+        let routing = MacAudioOutputRouting(defaults: offline
+            ? UserDefaults(suiteName: "FieldHT.Mac.Offline") ?? .standard : .standard)
+        routing.onChange = { [weak worker] device in worker?.setOutputDevice(device) }
+        worker?.setOutputDevice(routing.current?.objectID)
+        outputRouting = routing
     }
 
     init(transport: MacAudioTransport, worker: MacAudioProcessing?, microphoneTimeLimit: Duration = .seconds(60), requestMicrophone: @escaping () async -> Bool) {

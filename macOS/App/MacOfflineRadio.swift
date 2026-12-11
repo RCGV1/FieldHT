@@ -1,0 +1,133 @@
+#if DEBUG
+import Foundation
+import FieldHTProtocol
+import FieldHTMacCore
+
+/// In-process GAIA command peer. It never opens a radio, audio input, network, or firmware link.
+@MainActor
+final class MacOfflineRadio: MacSessionTransport {
+    static let peer = PairedRadio(id: "offline-v147", name: "Offline Test Radio", hasAudioService: false)
+    private(set) var isConnected = false
+    let supportsAudio = false
+    let audioIsOpen = false
+    var controlIsConnected: Bool { isConnected }
+    var onData: ((Data) -> Void)?
+    var onDisconnect: ((Error?) -> Void)?
+    var onAudioData: ((Data) -> Void)?
+    var onAudioClose: ((Error?) -> Void)?
+    private var framer = GAIAFramer()
+    private var generation = UUID()
+    private var region = 0
+    private var channels: [Int: [Int: Channel]] = [:]
+    private var settings = Settings.empty()
+    private var beacon: BeaconSettings
+    var ignoreNextBeaconWrite = false
+    var rejectedSlot: Int?
+
+    init() {
+        var initial = BeaconSettings.empty()
+        initial.aprsSymbol = "/>"
+        initial.smartBeaconMinimumInterval = 0
+        initial.smartBeaconMaximumInterval = 15
+        beacon = initial
+        var initialChannel = Self.emptyChannel(0)
+        initialChannel.name = "Local Test"
+        initialChannel.rxFreq = 146.52
+        initialChannel.txFreq = 146.52
+        channels[0] = [0: initialChannel]
+        initialChannel.channelID = 1
+        initialChannel.name = ""
+        initialChannel.rxFreq = 145.50
+        initialChannel.txFreq = 145.50
+        channels[0]?[1] = initialChannel
+    }
+
+    func connect(address: String) async throws {
+        guard address == Self.peer.id else { throw MacRadioError.notConnected }
+        try await Task.sleep(for: .milliseconds(40))
+        isConnected = true
+    }
+
+    func waitForPendingIO() async {}
+    func openAudio() async throws { throw MacRadioError.unsupported("Audio is unavailable on the offline command fixture.") }
+    func sendAudio(_ bytes: Data) async throws { throw MacRadioError.notConnected }
+    func abortAudio() {}
+
+    func disconnect() {
+        let notify = isConnected
+        isConnected = false
+        generation = UUID()
+        framer = GAIAFramer()
+        if notify { onDisconnect?(nil) }
+    }
+
+    func send(_ data: Data) async throws {
+        guard isConnected else { throw MacRadioError.notConnected }
+        let current = generation
+        for packet in framer.append(data) {
+            let message = try ProtocolDecoder.decodeMessage(packet)
+            guard message.commandGroup == .basic, let command = BasicCommand(rawValue: message.command) else {
+                continue
+            }
+            let body = try response(command, body: message.body)
+            let reply = try GAIAFramer.encode(ProtocolEncoder.encodeMessage(
+                commandGroup: .basic, command: command.rawValue, isReply: true, body: body
+            ))
+            try await Task.sleep(for: .milliseconds(4))
+            guard generation == current, isConnected else { throw MacRadioError.notConnected }
+            onData?(reply)
+        }
+    }
+
+    private func response(_ command: BasicCommand, body: Data) throws -> Data {
+        switch command {
+        case .getDevInfo:
+            return Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, 64, 0])
+        case .readSettings: return Data([0]) + ProtocolEncoder.encodeSettings(settings)
+        case .writeSettings:
+            settings = try ProtocolDecoder.decodeSettings(body)
+            return Data([0])
+        case .getHTStatus:
+            return Data([0, 0x81, 0, UInt8(0x60 | (region >> 2)), UInt8((region & 3) << 6)])
+        case .readStatus:
+            switch body.last {
+            case 2: return Data([0, 0, 2, 0x1c, 0x84])
+            case 4: return Data([0, 0, 4, 82])
+            default: return Data([4])
+            }
+        case .readRFCh:
+            guard let id = body.first, id < 64 else { return Data([4]) }
+            let channel = channels[region]?[Int(id)] ?? Self.emptyChannel(Int(id))
+            return Data([0]) + ProtocolEncoder.encodeChannel(channel)
+        case .writeRFCh:
+            let channel = try ProtocolDecoder.decodeChannel(body)
+            guard channel.channelID != rejectedSlot else { return Data([4]) }
+            channels[region, default: [:]][channel.channelID] = channel
+            return Data([0, UInt8(channel.channelID)])
+        case .readBSSSettings:
+            return Data([0]) + ProtocolEncoder.encodeBeaconSettings(beacon)
+        case .writeBSSSettings:
+            guard body.count == 52 else { return Data([4]) }
+            if ignoreNextBeaconWrite { ignoreNextBeaconWrite = false }
+            else { beacon = try ProtocolDecoder.decodeBeaconSettings(body) }
+            return Data([0])
+        case .readRegionName:
+            return Data([0]) + Data((body.first == 1 ? "Fixture Spare" : "Fixture Group").utf8)
+        case .setRegion:
+            guard let value = body.first, value < 2 else { return Data([4]) }
+            region = Int(value)
+            return Data([0])
+        case .registerNotification, .setTime: return Data([0])
+        default: return Data([1])
+        }
+    }
+
+    private static func emptyChannel(_ id: Int) -> Channel {
+        Channel(channelID: id, txMod: .fm, txFreq: 0, rxMod: .fm, rxFreq: 0,
+                txSubAudio: nil, rxSubAudio: nil, scan: false, txAtMaxPower: false,
+                talkAround: false, bandwidth: .narrow, preDeEmphBypass: false,
+                sign: false, txAtMedPower: false, txDisable: true, fixedFreq: false,
+                fixedBandwidth: false, fixedTxPower: false, mute: false, name: "")
+    }
+}
+#endif
