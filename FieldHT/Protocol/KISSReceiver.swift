@@ -18,6 +18,10 @@ public struct KISSReceiver {
     public mutating func setSubscribed(_ subscribed: Bool) {
         guard subscribed != self.subscribed else { return }
         self.subscribed = subscribed
+        discardPartialFrame()
+    }
+
+    public mutating func discardPartialFrame() {
         bytes.removeAll()
         state = .waiting
     }

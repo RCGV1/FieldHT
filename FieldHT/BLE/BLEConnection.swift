@@ -789,6 +789,11 @@ extension BLEConnection: CBPeripheralDelegate {
         error: Error?
     ) {
         guard peripheral === self.peripheral else { return }
+        #if DEBUG
+        if error != nil, characteristic === kissCharacteristic {
+            kissReceiver.discardPartialFrame()
+        }
+        #endif
         if let error = error {
              print("BLE: Error updating value for char \(characteristicLabel(characteristic)): \(error.localizedDescription)")
              return
@@ -855,12 +860,6 @@ extension BLEConnection: CBPeripheralDelegate {
         }
         #endif
         guard characteristic === indicateCharacteristic else { return }
-        #if DEBUG
-        if error != nil, characteristic === kissCharacteristic {
-            kissReceiver.setSubscribed(false)
-            kissReceiver.setSubscribed(characteristic.isNotifying)
-        }
-        #endif
         if let error {
             failConnect(error)
         } else if !characteristic.isNotifying {
