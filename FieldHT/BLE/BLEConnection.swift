@@ -127,6 +127,18 @@ public class BLEConnection: NSObject {
         self.centralManager = CBCentralManager(delegate: self, queue: nil, options: options)
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    /// A simulator test transport overrides the link methods without creating a CoreBluetooth manager.
+    init(fixtureDeviceUUID: UUID) {
+        deviceUUID = fixtureDeviceUUID
+        restoreIdentifier = ""
+        stateRestorationEnabled = false
+        connectionTimeout = 0
+        bluetoothStartupTimeout = 0
+        super.init()
+    }
+    #endif
+
     // MARK: - Public API
 
     public func connect() async throws {

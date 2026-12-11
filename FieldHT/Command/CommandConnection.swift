@@ -67,7 +67,7 @@ public class CommandConnection: BLEConnectionDelegate {
     
 
     
-    private init(bleConnection: BLEConnection) {
+    init(bleConnection: BLEConnection) {
         self.bleConnection = bleConnection
         self.bleConnection.delegate = self
     }

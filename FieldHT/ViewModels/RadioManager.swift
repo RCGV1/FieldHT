@@ -166,6 +166,7 @@ public class RadioManager: ObservableObject {
     private var speakerMicConnectionController: SpeakerMicController?
     private var speakerMicObservation: AnyCancellable?
     private let defaults: UserDefaults
+    private let makeRadioController: (UUID, RadioManager) -> RadioController
     private var transportBluetoothAvailable = false
     private var connectionHealthTask: Task<Void, Never>?
     private var radioPollTask: Task<Void, Never>?
@@ -186,8 +187,14 @@ public class RadioManager: ObservableObject {
     private let normalRadioPollInterval: TimeInterval = 60
     private let speakerMicQuietRadioPollInterval: TimeInterval = 300
     
-    public init(restoreSavedRadio: Bool = true, defaults: UserDefaults = .standard) {
+    public convenience init(restoreSavedRadio: Bool = true, defaults: UserDefaults = .standard) {
+        self.init(restoreSavedRadio: restoreSavedRadio, defaults: defaults, makeRadioController: RadioController.newBLE)
+    }
+
+    init(restoreSavedRadio: Bool, defaults: UserDefaults,
+         makeRadioController: @escaping (UUID, RadioManager) -> RadioController) {
         self.defaults = defaults
+        self.makeRadioController = makeRadioController
         if defaults.object(forKey: autoReconnectEnabledKey) == nil {
             defaults.set(true, forKey: autoReconnectEnabledKey)
         }
@@ -317,7 +324,7 @@ public class RadioManager: ObservableObject {
                     self.connectionControllerDeviceUUID = nil
                 }
 
-                let controller = self.connectionController ?? RadioController.newBLE(deviceUUID: deviceUUID, radioManager: self)
+                let controller = self.connectionController ?? self.makeRadioController(deviceUUID, self)
                 self.connectionController = controller
                 self.connectionControllerDeviceUUID = deviceUUID
 
@@ -464,6 +471,7 @@ public class RadioManager: ObservableObject {
     /// Called by the BLE layer when the transport drops unexpectedly.
     /// This is intentionally lightweight and safe to call multiple times.
     public func handleTransportDidDisconnect(error: Error?) {
+        guard !isDisconnecting, isConnected || isConnecting || isAutoReconnecting else { return }
         cancelSpeakerMicConnection()
         let status = currentStatus
         print(
@@ -512,8 +520,7 @@ public class RadioManager: ObservableObject {
     public func handleTransportBluetoothAvailable() {
         transportBluetoothAvailable = true
         guard autoReconnectEnabled, !isRadioReconnectPaused, !isConnected, !isConnecting, !isDisconnecting,
-              let uuid = lastPairedDeviceUUID else { return }
-        _ = cancelConnectionTasks()
+              reconnectTask == nil, let uuid = lastPairedDeviceUUID else { return }
         startAutoReconnect(to: uuid)
     }
 
@@ -569,7 +576,7 @@ public class RadioManager: ObservableObject {
                         self.connectionControllerDeviceUUID = nil
                     }
 
-                    let controller = self.connectionController ?? RadioController.newBLE(deviceUUID: deviceUUID, radioManager: self)
+                    let controller = self.connectionController ?? self.makeRadioController(deviceUUID, self)
                     self.connectionController = controller
                     self.connectionControllerDeviceUUID = deviceUUID
 

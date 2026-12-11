@@ -118,8 +118,9 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
                 guard let command = packet.first else { continue }
                 if command == 1 {
                     receiveRunActive = false
-                    if monitorEnabled { try? playPending(force: true) }
+                    if monitorEnabled { playPendingReportingErrors(force: true) }
                     jitter.reprime()
+                    statistics.bufferedSamples = scheduledSamples + jitter.sampleCount
                     codec.resetDecoder()
                     onReceive?(AudioLevel(), statistics, streamGeneration)
                     continue
@@ -138,18 +139,11 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
                 statistics.frames += 1; statistics.samples += samples.count
                 statistics.lastAudioAt = ProcessInfo.processInfo.systemUptime
                 if let recordingID { recorder.append(samples, id: recordingID) }
-                do {
-                    if monitorEnabled && outputAvailable {
-                        let dropped = jitter.discardedSamples
-                        jitter.append(samples)
-                        statistics.discardedSamples += jitter.discardedSamples - dropped
-                        try playPending()
-                    }
-                } catch {
-                    if !reportedReceiveError {
-                        reportedReceiveError = true
-                        onError?(error, streamGeneration)
-                    }
+                if monitorEnabled && outputAvailable {
+                    let dropped = jitter.discardedSamples
+                    jitter.append(samples)
+                    statistics.discardedSamples += jitter.discardedSamples - dropped
+                    playPendingReportingErrors()
                 }
                 statistics.bufferedSamples = scheduledSamples + jitter.sampleCount
                 let now = ProcessInfo.processInfo.systemUptime
@@ -158,6 +152,15 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
                     lastReceiveMeter = now
                 }
             }
+        }
+    }
+
+    private func playPendingReportingErrors(force: Bool = false) {
+        do { try playPending(force: force) }
+        catch {
+            guard !reportedReceiveError else { return }
+            reportedReceiveError = true
+            onError?(error, streamGeneration)
         }
     }
 

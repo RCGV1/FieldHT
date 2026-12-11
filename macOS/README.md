@@ -89,7 +89,8 @@ Packet section also provides access to KISS mode.
 
 In debug builds, `FIELDHT_OFFLINE_FIXTURE=1` enables an in-process command peer
 for channel and APRS workflows. Its state persists across reconnects in the
-same app process. `FIELDHT_LOCAL_SIMULATOR=1` opens the live firmware panel,
+same app process. Use Connect > Interrupt Fixture Link to exercise automatic
+reconnect without changing Bluetooth settings. `FIELDHT_LOCAL_SIMULATOR=1` opens the live firmware panel,
 which defaults to port 8770 and can be pointed at another local instance with
 `FIELDHT_LOCAL_SIMULATOR_PORT`. Use the panel for firmware display and keypad
 testing, and the command peer for channel and APRS operations.

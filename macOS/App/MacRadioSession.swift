@@ -157,6 +157,7 @@ final class MacRadioSession {
                 self.connectionMessage = "Connection stopped"
                 self.error = error.localizedDescription
                 self.manualDisconnect = true
+                self.client.reset()
                 self.link.disconnect()
                 self.record("Connection failed: \(error.localizedDescription)")
             }
@@ -221,13 +222,24 @@ final class MacRadioSession {
             audio.reset()
             link.disconnect()
         }
-        connected = false; connecting = false; loadingChannels = false; performingCommand = false
+        connected = false; connecting = false
+        clearRadioState()
+        connectionMessage = "Not connected"
+    }
+
+    private func clearRadioState() {
+        loadingChannels = false; performingCommand = false
         deviceInfo = nil; settings = nil; status = nil; frequencyRanges = nil
         channels.removeAll(); regionNames.removeAll(); battery = "--"; channelLoadMessage = ""
         receivedAssembler = TncPacketAssembler(); transmittedAssembler = TncPacketAssembler()
         doubleBeforeScan = nil
-        connectionMessage = "Not connected"
     }
+
+    #if DEBUG
+    func interruptOfflineLink() {
+        (link as? MacOfflineRadio)?.disconnect()
+    }
+    #endif
 
     func releaseForFirmwareUpdate() async {
         disconnect()
@@ -242,21 +254,22 @@ final class MacRadioSession {
         connected = false; transmitArmed = false
         audio.reset()
         channelTask?.cancel(); batteryTask?.cancel()
-        loadingChannels = false; performingCommand = false
-        channelLoadMessage = ""; battery = "--"
-        receivedAssembler = TncPacketAssembler(); transmittedAssembler = TncPacketAssembler()
+        clearRadioState()
+        if wasReady {
+            epoch = UUID()
+            connectionTask?.cancel(); connectionTask = nil
+        }
         record("Radio disconnected\(error.map { ": \($0.localizedDescription)" } ?? "").")
         guard wasReady, autoReconnect, !manualDisconnect, let address = lastAddress else {
             connecting = false; connectionMessage = "Disconnected"; return
         }
-        epoch = UUID()
-        connectionTask?.cancel(); connectionTask = nil
         reconnectTask?.cancel()
         connecting = true
         let token = epoch
         let radio = PairedRadio(id: address, name: connectedName, hasAudioService: true)
         reconnectTask = Task { [weak self] in
             guard let self else { return }
+            defer { if self.epoch == token { self.reconnectTask = nil } }
             for attempt in 1...3 {
                 self.connecting = true
                 self.connectionMessage = "Reconnecting (\(attempt)/3)..."
@@ -270,6 +283,8 @@ final class MacRadioSession {
                     return
                 } catch {
                     guard self.epoch == token, !Task.isCancelled else { return }
+                    self.client.reset()
+                    self.link.disconnect()
                 }
             }
             guard self.epoch == token else { return }

@@ -127,6 +127,60 @@ final class ReceiveAudioRecorderTests: XCTestCase {
         XCTAssertEqual(pcm.floatChannelData![0][0], Float(16_000) / 32768, accuracy: 0.0001)
     }
 
+    @MainActor
+    func testSwitchingPlaybackOutputsKeepsSilentReceiveRecordingIntact() async throws {
+        let routing = MacAudioOutputRouting()
+        guard let main = routing.current, let alternate = routing.devices.first(where: {
+            $0.id != main.id && !$0.name.localizedCaseInsensitiveContains("Aggregate")
+        }) else { throw XCTSkip("Two host playback outputs are required for this local audio fixture.") }
+        let probe = RecordingProbe()
+        let recorder = ReceiveAudioRecorder(makeSink: { _ in TestRecordingSink(probe: probe) })
+        let worker = try AudioDSPWorker(recorder: recorder)
+        let generation = UUID()
+        worker.configureMonitor(enabled: true, volume: 0, generation: generation)
+        worker.setReceiveEnabled(true, generation: generation)
+        worker.onError = { error, _ in XCTFail("Could not switch receive playback: \(error.localizedDescription)") }
+        defer { worker.reset() }
+        let recording = UUID()
+        try await worker.startRecording(url, id: recording)
+        let codec = try SBCCodec()
+        let frame = RadioAudioFramer.encode(payload: try codec.encode([Int16](repeating: 0, count: 128)[...]))
+        let routes = [main.objectID, alternate.objectID, nil, main.objectID]
+        let framesPerRoute = 16
+        for output in routes {
+            worker.setOutputDevice(output)
+            for _ in 0..<framesPerRoute { worker.receive(frame) }
+            worker.receive(RadioAudioFramer.endTransmission)
+        }
+        await withCheckedContinuation { continuation in
+            worker.queue.async { continuation.resume() }
+        }
+        worker.stopRecording(matching: recording)
+        await worker.finishRecording()
+        XCTAssertEqual(probe.samples.count, routes.count * framesPerRoute * 128)
+        XCTAssertTrue(probe.samples.allSatisfy { $0 == 0 })
+    }
+
+    func testShortReceiveBurstReportsAnUnavailableOutput() async throws {
+        let worker = try AudioDSPWorker()
+        defer { worker.reset() }
+        let generation = UUID()
+        let reported = expectation(description: "receive output error")
+        worker.onError = { _, receivedGeneration in
+            XCTAssertEqual(receivedGeneration, generation)
+            reported.fulfill()
+        }
+        worker.configureMonitor(enabled: true, volume: 0, generation: generation)
+        worker.setReceiveEnabled(true, generation: generation)
+        worker.setOutputDevice(0x7fff_fffe)
+
+        let codec = try SBCCodec()
+        let frame = RadioAudioFramer.encode(payload: try codec.encode([Int16](repeating: 0, count: 128)[...]))
+        worker.receive(frame)
+        worker.receive(RadioAudioFramer.endTransmission)
+        await fulfillment(of: [reported], timeout: 1)
+    }
+
     func testSlowDiskDoesNotBlockReceiveDecoding() async throws {
         let probe = RecordingProbe(), release = DispatchSemaphore(value: 0)
         let entered = expectation(description: "recording writer blocked")

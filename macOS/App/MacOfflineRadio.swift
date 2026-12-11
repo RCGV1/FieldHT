@@ -8,8 +8,9 @@ import FieldHTMacCore
 final class MacOfflineRadio: MacSessionTransport {
     static let peer = PairedRadio(id: "offline-v147", name: "Offline Test Radio", hasAudioService: false)
     private(set) var isConnected = false
-    let supportsAudio = false
-    let audioIsOpen = false
+    let supportsAudio: Bool
+    private(set) var audioIsOpen = false
+    private(set) var audioOpenCount = 0
     var controlIsConnected: Bool { isConnected }
     var onData: ((Data) -> Void)?
     var onDisconnect: ((Error?) -> Void)?
@@ -25,8 +26,11 @@ final class MacOfflineRadio: MacSessionTransport {
     var disconnectBeforeBeaconReadback = false
     private var pendingBeaconReadback = false
     var rejectedSlot: Int?
+    var remainingRejectedDeviceInfoReads = 0
+    private(set) var connectionAttempts: [ContinuousClock.Instant] = []
 
-    init() {
+    init(supportsAudio: Bool = false) {
+        self.supportsAudio = supportsAudio
         var initial = BeaconSettings.empty()
         initial.aprsSymbol = "/>"
         initial.smartBeaconMinimumInterval = 0
@@ -46,22 +50,34 @@ final class MacOfflineRadio: MacSessionTransport {
 
     func connect(address: String) async throws {
         guard address == Self.peer.id else { throw MacRadioError.notConnected }
+        connectionAttempts.append(.now)
         try await Task.sleep(for: .milliseconds(40))
         isConnected = true
     }
 
+    func changeRegionOnRadio(_ region: Int) { self.region = region }
+
     func waitForPendingIO() async {}
-    func openAudio() async throws { throw MacRadioError.unsupported("Audio is unavailable on the offline command fixture.") }
+    func openAudio() async throws {
+        guard isConnected, supportsAudio else {
+            throw MacRadioError.unsupported("Audio is unavailable on this offline command fixture.")
+        }
+        audioOpenCount += 1
+        audioIsOpen = true
+    }
     func sendAudio(_ bytes: Data) async throws { throw MacRadioError.notConnected }
     func abortAudio() {}
 
     func disconnect() {
         let notify = isConnected
         isConnected = false
+        let wasAudioOpen = audioIsOpen
+        audioIsOpen = false
         generation = UUID()
         framer = GAIAFramer()
         pendingBeaconReadback = false
         if notify { onDisconnect?(nil) }
+        if wasAudioOpen { onAudioClose?(nil) }
     }
 
     /// Delivers raw RX data, including callbacks already queued before disconnect.
@@ -99,6 +115,10 @@ final class MacOfflineRadio: MacSessionTransport {
     private func response(_ command: BasicCommand, body: Data) throws -> Data {
         switch command {
         case .getDevInfo:
+            if remainingRejectedDeviceInfoReads > 0 {
+                remainingRejectedDeviceInfoReads -= 1
+                return Data([4])
+            }
             return Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, 64, 0])
         case .readSettings: return Data([0]) + ProtocolEncoder.encodeSettings(settings)
         case .writeSettings:

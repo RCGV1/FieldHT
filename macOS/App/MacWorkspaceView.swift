@@ -143,7 +143,14 @@ private struct MacConnectionView: View {
                             Button("Cancel Connection", role: .cancel) { session.disconnect() }
                         }
                     } else if session.connected {
-                        Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
+                        HStack {
+                            Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
+                            #if DEBUG
+                            if session.isOffline {
+                                Button("Interrupt Fixture Link") { session.interruptOfflineLink() }
+                            }
+                            #endif
+                        }
                     }
                     Toggle("Reconnect Automatically", isOn: $session.autoReconnect)
                     Text(session.isOffline

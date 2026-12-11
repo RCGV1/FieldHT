@@ -31,7 +31,7 @@ public class RadioController: ObservableObject {
     private let channelHydrationPacingNanoseconds: UInt64 = 35_000_000
     private let channelHydrationRetryBackoffNanoseconds: UInt64 = 120_000_000
     
-    private init(connection: CommandConnection) {
+    init(connection: CommandConnection) {
         self.connection = connection
     }
     
