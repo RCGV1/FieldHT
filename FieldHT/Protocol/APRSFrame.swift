@@ -196,6 +196,7 @@ public struct TncPacketAssembler: Sendable {
     private static let maximumPacketSize = 330
     private var pendingData = Data()
     private var expectedFragmentID: Int?
+    private var channelID: Int?
 
     public init() {}
 
@@ -203,26 +204,29 @@ public struct TncPacketAssembler: Sendable {
         if fragment.fragmentID == 0 {
             pendingData.removeAll(keepingCapacity: true)
             expectedFragmentID = 0
+            channelID = nil
         }
 
-        guard expectedFragmentID == fragment.fragmentID else {
-            pendingData.removeAll(keepingCapacity: false)
-            expectedFragmentID = nil
+        guard expectedFragmentID == fragment.fragmentID,
+              fragment.data.count <= Self.maximumPacketSize - pendingData.count else {
+            self = TncPacketAssembler()
             return nil
         }
 
-        guard pendingData.count + fragment.data.count <= Self.maximumPacketSize else {
-            pendingData.removeAll(keepingCapacity: false)
-            expectedFragmentID = nil
-            return nil
+        if let reportedChannel = fragment.channelID {
+            if let channelID, channelID != reportedChannel {
+                self = TncPacketAssembler()
+                return nil
+            }
+            channelID = reportedChannel
         }
-
         pendingData.append(fragment.data)
 
         if fragment.isFinalFragment {
             let completed = pendingData
             pendingData.removeAll(keepingCapacity: true)
             expectedFragmentID = nil
+            channelID = nil
             return completed
         }
 

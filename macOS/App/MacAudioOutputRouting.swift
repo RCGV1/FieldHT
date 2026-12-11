@@ -61,17 +61,16 @@ final class MacAudioOutputRouting {
     func refresh() {
         let previous = current
         devices = inventory()
-        if let selectedUID {
-            current = devices.first { $0.id == selectedUID }
-        } else {
-            var id = AudioDeviceID(0)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
-            current = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &id) == noErr
-                ? devices.first { $0.objectID == id }
-                : nil
-        }
+        current = selectedUID.flatMap { uid in devices.first { $0.id == uid } } ?? systemDefaultOutput()
         if previous?.id != current?.id || previous?.objectID != current?.objectID { onChange?(current?.objectID) }
+    }
+
+    private func systemDefaultOutput() -> Device? {
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &id) == noErr else { return nil }
+        return devices.first { $0.objectID == id }
     }
 
     private func inventory() -> [Device] {

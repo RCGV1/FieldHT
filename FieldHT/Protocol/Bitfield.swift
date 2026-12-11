@@ -21,7 +21,7 @@ public struct BitStream {
     }
     
     public mutating func readBits(_ count: Int) throws -> [Bool] {
-        guard position + count <= bits.count else {
+        guard count >= 0, count <= remaining else {
             throw BitfieldError.endOfStream
         }
         let result = Array(bits[position..<(position + count)])

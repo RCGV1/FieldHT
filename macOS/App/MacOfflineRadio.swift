@@ -22,6 +22,8 @@ final class MacOfflineRadio: MacSessionTransport {
     private var settings = Settings.empty()
     private var beacon: BeaconSettings
     var ignoreNextBeaconWrite = false
+    var disconnectBeforeBeaconReadback = false
+    private var pendingBeaconReadback = false
     var rejectedSlot: Int?
 
     init() {
@@ -58,7 +60,17 @@ final class MacOfflineRadio: MacSessionTransport {
         isConnected = false
         generation = UUID()
         framer = GAIAFramer()
+        pendingBeaconReadback = false
         if notify { onDisconnect?(nil) }
+    }
+
+    /// Delivers raw RX data, including callbacks already queued before disconnect.
+    func deliverReceivedFragment(_ body: Data) throws {
+        let message = ProtocolEncoder.encodeMessage(
+            commandGroup: .basic, command: BasicCommand.eventNotification.rawValue,
+            body: Data([EventType.dataRxd.rawValue]) + body
+        )
+        onData?(try GAIAFramer.encode(message))
     }
 
     func send(_ data: Data) async throws {
@@ -68,6 +80,11 @@ final class MacOfflineRadio: MacSessionTransport {
             let message = try ProtocolDecoder.decodeMessage(packet)
             guard message.commandGroup == .basic, let command = BasicCommand(rawValue: message.command) else {
                 continue
+            }
+            if command == .readBSSSettings, pendingBeaconReadback, disconnectBeforeBeaconReadback {
+                disconnectBeforeBeaconReadback = false
+                disconnect()
+                throw MacRadioError.notConnected
             }
             let body = try response(command, body: message.body)
             let reply = try GAIAFramer.encode(ProtocolEncoder.encodeMessage(
@@ -105,11 +122,15 @@ final class MacOfflineRadio: MacSessionTransport {
             channels[region, default: [:]][channel.channelID] = channel
             return Data([0, UInt8(channel.channelID)])
         case .readBSSSettings:
+            pendingBeaconReadback = false
             return Data([0]) + ProtocolEncoder.encodeBeaconSettings(beacon)
         case .writeBSSSettings:
             guard body.count == 52 else { return Data([4]) }
             if ignoreNextBeaconWrite { ignoreNextBeaconWrite = false }
-            else { beacon = try ProtocolDecoder.decodeBeaconSettings(body) }
+            else {
+                beacon = try ProtocolDecoder.decodeBeaconSettings(body)
+                pendingBeaconReadback = true
+            }
             return Data([0])
         case .readRegionName:
             return Data([0]) + Data((body.first == 1 ? "Fixture Spare" : "Fixture Group").utf8)

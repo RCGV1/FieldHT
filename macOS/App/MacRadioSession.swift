@@ -575,6 +575,7 @@ final class MacRadioSession {
                 let channel = try ProtocolDecoder.decodeChannel(data, supportsDMR: deviceInfo?.supportsDMR == true)
                 storeChannel(channel)
             case .dataRxd, .dataTxd:
+                guard connected, link.controlIsConnected else { return }
                 let fragment = try ProtocolDecoder.decodeTncDataFragment(data)
                 let packet = kind == EventType.dataRxd.rawValue ? receivedAssembler.append(fragment) : transmittedAssembler.append(fragment)
                 if let packet {

@@ -150,7 +150,7 @@ struct MacAudioConsoleView: View {
                 Picker("Receive Output", selection: Binding(get: { routing.selectedUID }, set: routing.select)) {
                     Text("System Default").tag(nil as String?)
                     ForEach(routing.devices) { device in Text(device.name).tag(Optional(device.id)) }
-                    if let selected = routing.selectedUID, routing.current == nil {
+                    if let selected = routing.selectedUID, !routing.devices.contains(where: { $0.id == selected }) {
                         Text("Saved Output (Disconnected)").tag(Optional(selected))
                     }
                 }
