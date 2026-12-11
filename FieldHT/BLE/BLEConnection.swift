@@ -55,6 +55,14 @@ public class BLEConnection: NSObject {
     private var indicateCharacteristic: CBCharacteristic?
     private var auxCharacteristic: CBCharacteristic?
 
+    #if DEBUG
+    private static let kissService = CBUUID(string: "00000001-ba2a-46c9-ae49-01b0961f68bb")
+    private static let kissReceiveUUID = CBUUID(string: "00000003-ba2a-46c9-ae49-01b0961f68bb")
+    private var kissCharacteristic: CBCharacteristic?
+    private var kissReceiver = KISSReceiver()
+    private let inspectKISS = ProcessInfo.processInfo.environment["FIELDHT_KISS_RECEIVE"] == "1"
+    #endif
+
     public weak var delegate: BLEConnectionDelegate? {
         didSet {
             // State restoration can complete before higher layers attach a delegate.
@@ -262,6 +270,10 @@ public class BLEConnection: NSObject {
         writeCharacteristic = nil
         indicateCharacteristic = nil
         auxCharacteristic = nil
+        #if DEBUG
+        kissCharacteristic = nil
+        kissReceiver.setSubscribed(false)
+        #endif
         connectAttemptID = nil
         didReachReadyState = false
         didStartConnectFlow = false
@@ -376,7 +388,12 @@ public class BLEConnection: NSObject {
         recordCaptureNote(category: "service_discovery_started", message: "Starting service discovery", fields: [
             "device_uuid": peripheral.identifier.uuidString
         ])
-        peripheral.discoverServices([radioServiceUUID])
+        #if DEBUG
+        let serviceIDs = inspectKISS && radioManager != nil ? [radioServiceUUID, Self.kissService] : [radioServiceUUID]
+        #else
+        let serviceIDs = [radioServiceUUID]
+        #endif
+        peripheral.discoverServices(serviceIDs)
     }
 
     private func startConnectTimeout(seconds: TimeInterval) {
@@ -676,6 +693,12 @@ extension BLEConnection: CBPeripheralDelegate {
             return
         }
 
+        #if DEBUG
+        if inspectKISS, radioManager != nil, let kiss = services.first(where: { $0.uuid == Self.kissService }) {
+            peripheral.discoverCharacteristics([Self.kissReceiveUUID], for: kiss)
+        }
+        #endif
+
         print("BLE: Found radio service UUID: \(radioService.uuid.uuidString), discovering characteristics...")
         characteristicDiscoveryStartedAt = Date()
         recordCaptureNote(category: "radio_service", message: "Found radio service", fields: ["uuid": radioService.uuid.uuidString])
@@ -691,6 +714,17 @@ extension BLEConnection: CBPeripheralDelegate {
         error: Error?
     ) {
         guard peripheral === self.peripheral else { return }
+        #if DEBUG
+        if service.uuid == Self.kissService {
+            if error == nil, let receive = service.characteristics?.first(where: {
+                $0.uuid == Self.kissReceiveUUID && $0.properties.contains(.notify)
+            }) {
+                kissCharacteristic = receive
+                peripheral.setNotifyValue(true, for: receive)
+            }
+            return
+        }
+        #endif
         if let error {
             print("BLE: Error discovering characteristics for service \(service.uuid): \(error.localizedDescription)")
             recordCaptureNote(category: "discover_characteristics_error", message: "Characteristic discovery failed", fields: [
@@ -762,6 +796,24 @@ extension BLEConnection: CBPeripheralDelegate {
         
         guard let data = characteristic.value else { return }
 
+        #if DEBUG
+        if characteristic === kissCharacteristic {
+            for packet in kissReceiver.receive(data) {
+                print("[KISS-RX] port \(packet.port), \(packet.payload.count) bytes")
+                if BLECaptureStore.isEnabled {
+                    Task {
+                        await BLECaptureStore.shared.recordPacket(
+                            direction: "kiss-rx",
+                            characteristicUUID: characteristic.uuid.uuidString,
+                            data: packet.payload
+                        )
+                    }
+                }
+            }
+            return
+        }
+        #endif
+
         // During OTA we may receive indications on more than one characteristic.
         guard characteristic.uuid == radioIndicateUUID || characteristic.uuid == radioAuxUUID else { return }
 
@@ -796,7 +848,19 @@ extension BLEConnection: CBPeripheralDelegate {
             "isNotifying": String(characteristic.isNotifying),
             "error": error?.localizedDescription ?? "nil"
         ])
+        #if DEBUG
+        if characteristic === kissCharacteristic {
+            kissReceiver.setSubscribed(error == nil && characteristic.isNotifying)
+            return
+        }
+        #endif
         guard characteristic === indicateCharacteristic else { return }
+        #if DEBUG
+        if error != nil, characteristic === kissCharacteristic {
+            kissReceiver.setSubscribed(false)
+            kissReceiver.setSubscribed(characteristic.isNotifying)
+        }
+        #endif
         if let error {
             failConnect(error)
         } else if !characteristic.isNotifying {
@@ -814,6 +878,12 @@ extension BLEConnection: CBPeripheralDelegate {
         let uuids = invalidatedServices.map(\.uuid.uuidString).joined(separator: ",")
         print("BLE: services modified/invalidated -> [\(uuids)]")
         recordCaptureNote(category: "services_modified", message: "Services modified", fields: ["uuids": uuids])
+        #if DEBUG
+        if invalidatedServices.contains(where: { $0.uuid == Self.kissService }) {
+            kissReceiver.setSubscribed(false)
+            kissCharacteristic = nil
+        }
+        #endif
         if invalidatedServices.contains(where: { $0.uuid == radioServiceUUID }) {
             failConnect(BLEError.serviceNotFound)
         }
