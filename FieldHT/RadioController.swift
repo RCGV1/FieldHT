@@ -1010,127 +1010,47 @@ public class RadioController: ObservableObject {
     /// Set region name
     public func setRegionName(_ regionID: Int, name: String) async throws {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard var currentState = state else {
-            throw RadioError.stateNotInitialized
-        }
-        
-        guard regionID < currentState.deviceInfo.regionCount else {
-            throw RadioError.invalidChannelID // reusing error or make new one
+        guard let deviceInfo = state?.deviceInfo else { throw RadioError.stateNotInitialized }
+        let groups = 0..<deviceInfo.regionCount
+        guard groups.contains(regionID) else { throw RadioError.invalidChannelID }
+
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+
+        let priorRegion = try await connection.getStatus().currRegion
+        guard groups.contains(priorRegion) else { throw RadioError.regionSwitchFailed }
+        let switching = priorRegion != regionID
+        if switching {
+            _ = try await switchHardwareRegionConfirming(regionID, restoreRegionID: priorRegion)
         }
 
-        #if DEBUG
-        let regionCount = currentState.deviceInfo.regionCount
-        var beforeNames: [String] = []
-        if regionCount > 0 {
-            do {
-                beforeNames = []
-                for i in 0..<regionCount {
-                    beforeNames.append(try await connection.getRegionName(i))
-                }
-                print("[REGION-RENAME] Before: \(beforeNames.enumerated().map { "\($0.offset):\($0.element)" }.joined(separator: ", "))")
-            } catch {
-                print("[REGION-RENAME] Warning: failed to read names before rename: \(error)")
-                beforeNames = []
-            }
-        }
-        #endif
-
-        // Try name-only write FIRST (safer - only affects the name, no region config side effects)
-        // Then fall back to "write with region ID" if needed
+        let expected = ProtocolEncoder.channelNameForWire(name)
+        let confirmed: String
         do {
-            try await connection.setCurrentRegionName(name)
+            do {
+                try await connection.setCurrentRegionName(expected)
+            } catch ProtocolError.commandFailed(let status, _) where status == .notSupported || status == .invalidParameter {
+                try await connection.setRegionName(regionID, name: expected)
+            }
+            confirmed = try await connection.getRegionName(regionID)
+            guard confirmed == expected else { throw RadioError.regionNameUnconfirmed }
         } catch {
-            #if DEBUG
-            print("[REGION-RENAME] Name-only write failed (\(error)); trying write with region ID")
-            // Fallback: write with region ID included
-            do {
-                try await connection.setRegionName(regionID, name: name)
-            } catch {
-                #if DEBUG
-                print("[REGION-RENAME] Region+name write also failed (\(error)); trying switch+name-only path")
-                // Last resort: switch to target region, write name-only, restore
-                do {
-                    try await beginRegionSwitch()
-                    defer { endRegionSwitch() }
-
-                    let priorRegion = await MainActor.run {
-                        self.state?.status.currRegion ?? currentState.status.currRegion
-                    }
-
-                    if priorRegion != regionID {
-                        _ = try await switchHardwareRegionConfirming(regionID, restoreRegionID: priorRegion)
-                    }
-
-                    do {
-                        try await connection.setCurrentRegionName(name)
-                    } catch {
-                        if priorRegion != regionID {
-                            _ = try? await switchHardwareRegionConfirming(priorRegion, restoreRegionID: nil)
-                        }
-                        throw error
-                    }
-
-                    if priorRegion != regionID {
-                        _ = try await switchHardwareRegionConfirming(priorRegion, restoreRegionID: nil)
-                    }
-                } catch {
-                    print("[REGION-RENAME] All paths failed (\(error))")
-                    throw error
-                }
-                #else
-                throw error
-                #endif
+            if switching {
+                _ = try await switchHardwareRegionConfirming(priorRegion, restoreRegionID: nil)
             }
-            #else
             throw error
-            #endif
         }
 
-        var updatedRegionNames: [String]
-        #if DEBUG
-        if regionCount > 0 {
-            do {
-                var afterNames: [String] = []
-                for i in 0..<regionCount {
-                    afterNames.append(try await connection.getRegionName(i))
-                }
-
-                if !beforeNames.isEmpty, beforeNames.count == afterNames.count {
-                    let changed = zip(beforeNames, afterNames)
-                        .enumerated()
-                        .compactMap { idx, pair in pair.0 == pair.1 ? nil : idx }
-                    print("[REGION-RENAME] Changed indices: \(changed)")
-                }
-                print("[REGION-RENAME] After: \(afterNames.enumerated().map { "\($0.offset):\($0.element)" }.joined(separator: ", "))")
-
-                updatedRegionNames = afterNames
-            } catch {
-                print("[REGION-RENAME] Warning: failed to read names after rename: \(error)")
-                var newRegions = currentState.regionNames
-                if regionID < newRegions.count {
-                    newRegions[regionID] = name
-                }
-                updatedRegionNames = newRegions
-            }
-        } else {
-            updatedRegionNames = currentState.regionNames
+        if switching {
+            _ = try await switchHardwareRegionConfirming(priorRegion, restoreRegionID: nil)
         }
-        #else
-        // Update local state
-        var newRegions = currentState.regionNames
-        if regionID < newRegions.count {
-            newRegions[regionID] = name
-        }
-        updatedRegionNames = newRegions
-        #endif
-
         await MainActor.run {
-            guard var latestState = self.state else { return }
-            latestState.regionNames = updatedRegionNames
+            guard var latestState = self.state, latestState.regionNames.indices.contains(regionID) else { return }
+            latestState.regionNames[regionID] = confirmed
             self.state = latestState
         }
     }
-    
+
     /// Set current region
     public func setRegion(_ regionID: Int) async throws {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
@@ -1138,7 +1058,7 @@ public class RadioController: ObservableObject {
             throw RadioError.stateNotInitialized
         }
         
-        guard regionID < currentState.deviceInfo.regionCount else {
+        guard (0..<currentState.deviceInfo.regionCount).contains(regionID) else {
             throw RadioError.invalidChannelID
         }
         
@@ -1443,6 +1363,7 @@ public enum RadioError: LocalizedError {
     case connectionFailed
     case dataTooLong
     case regionSwitchFailed
+    case regionNameUnconfirmed
     
     public var errorDescription: String? {
         switch self {
@@ -1456,6 +1377,8 @@ public enum RadioError: LocalizedError {
             return "Data too long (max 330 bytes)."
         case .regionSwitchFailed:
             return "Radio did not confirm the requested memory group."
+        case .regionNameUnconfirmed:
+            return "The radio returned a different memory group name."
         }
     }
 }

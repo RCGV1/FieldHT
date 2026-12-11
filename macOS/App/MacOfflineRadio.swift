@@ -11,6 +11,9 @@ final class MacOfflineRadio: MacSessionTransport {
     let supportsAudio: Bool
     private(set) var audioIsOpen = false
     private(set) var audioOpenCount = 0
+    var holdNextAudioOpen = false
+    private var audioOpenGate: CheckedContinuation<Void, Never>?
+    var hasHeldAudioOpen: Bool { audioOpenGate != nil }
     var controlIsConnected: Bool { isConnected }
     var onData: ((Data) -> Void)?
     var onDisconnect: ((Error?) -> Void)?
@@ -27,6 +30,7 @@ final class MacOfflineRadio: MacSessionTransport {
     private var pendingBeaconReadback = false
     var rejectedSlot: Int?
     var remainingRejectedDeviceInfoReads = 0
+    var groupChangeBeforeNextChannelReply: (region: Int, selectedSlot: Int)?
     private(set) var connectionAttempts: [ContinuousClock.Instant] = []
 
     init(supportsAudio: Bool = false) {
@@ -57,14 +61,36 @@ final class MacOfflineRadio: MacSessionTransport {
 
     func changeRegionOnRadio(_ region: Int) { self.region = region }
 
+    func announceRegionFromRadio(_ region: Int, selectedSlot: Int) throws {
+        changeRegionOnRadio(region)
+        settings.channelA = selectedSlot
+        let status = try response(.getHTStatus, body: Data()).dropFirst()
+        try deliverEvent(.htStatusChanged, body: Data(status))
+    }
+
+    func setMemoryFixture(_ channel: Channel, region: Int) {
+        channels[region, default: [:]][channel.channelID] = channel
+    }
+
     func waitForPendingIO() async {}
     func openAudio() async throws {
         guard isConnected, supportsAudio else {
             throw MacRadioError.unsupported("Audio is unavailable on this offline command fixture.")
         }
+        let openingGeneration = generation
         audioOpenCount += 1
+        if holdNextAudioOpen {
+            holdNextAudioOpen = false
+            await withCheckedContinuation { audioOpenGate = $0 }
+        }
+        guard generation == openingGeneration, isConnected else { throw MacRadioError.notConnected }
         audioIsOpen = true
     }
+    func releaseHeldAudioOpen() {
+        audioOpenGate?.resume()
+        audioOpenGate = nil
+    }
+
     func sendAudio(_ bytes: Data) async throws { throw MacRadioError.notConnected }
     func abortAudio() {}
 
@@ -82,9 +108,13 @@ final class MacOfflineRadio: MacSessionTransport {
 
     /// Delivers raw RX data, including callbacks already queued before disconnect.
     func deliverReceivedFragment(_ body: Data) throws {
+        try deliverEvent(.dataRxd, body: body)
+    }
+
+    private func deliverEvent(_ event: EventType, body: Data) throws {
         let message = ProtocolEncoder.encodeMessage(
             commandGroup: .basic, command: BasicCommand.eventNotification.rawValue,
-            body: Data([EventType.dataRxd.rawValue]) + body
+            body: Data([event.rawValue]) + body
         )
         onData?(try GAIAFramer.encode(message))
     }
@@ -103,6 +133,10 @@ final class MacOfflineRadio: MacSessionTransport {
                 throw MacRadioError.notConnected
             }
             let body = try response(command, body: message.body)
+            if command == .readRFCh, let change = groupChangeBeforeNextChannelReply {
+                groupChangeBeforeNextChannelReply = nil
+                try announceRegionFromRadio(change.region, selectedSlot: change.selectedSlot)
+            }
             let reply = try GAIAFramer.encode(ProtocolEncoder.encodeMessage(
                 commandGroup: .basic, command: command.rawValue, isReply: true, body: body
             ))
@@ -153,7 +187,9 @@ final class MacOfflineRadio: MacSessionTransport {
             }
             return Data([0])
         case .readRegionName:
-            return Data([0]) + Data((body.first == 1 ? "Fixture Spare" : "Fixture Group").utf8)
+            guard let index = body.first, index < 2 else { return Data([5]) }
+            let name = index == 0 ? "Fixture 1" : "Fixture 2"
+            return Data([0, index]) + ProtocolEncoder.encodeWriteRegionNameNameOnly(name)
         case .setRegion:
             guard let value = body.first, value < 2 else { return Data([4]) }
             region = Int(value)

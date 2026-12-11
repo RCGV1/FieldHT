@@ -9,6 +9,9 @@ private final class RadioLinkFixture: BLEConnection {
     private var ready = false
     private(set) var attempts: [ContinuousClock.Instant] = []
     var nextError: BLEError?
+    private(set) var regionWrites: [UInt8] = []
+    var mismatchedChannelID: Int?
+    private(set) var regionNames = ["Group One", "Group Two"]
     private var status = Data([0x81, 0, 0x60, 0])
 
     override func connect() async throws {
@@ -49,7 +52,23 @@ private final class RadioLinkFixture: BLEConnection {
         case .getHTStatus: response = Data([0]) + status
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
-            response = Data([0]) + ProtocolEncoder.encodeChannel(.empty(channelID: slot))
+            response = Data([0]) + ProtocolEncoder.encodeChannel(.empty(channelID: mismatchedChannelID ?? slot))
+        case .setRegion:
+            guard let target = request.body.first else { return }
+            regionWrites.append(target)
+            if target < 2 {
+                status[3] = target << 6
+                response = Data([0])
+            } else { response = Data([5]) }
+        case .readRegionName:
+            guard let index = request.body.first, regionNames.indices.contains(Int(index)) else { return }
+            response = Data([0, index]) + ProtocolEncoder.encodeWriteRegionNameNameOnly(regionNames[Int(index)])
+        case .writeRegionName:
+            let target = request.body.count == 10 ? Int(status[3] >> 6) : Int(request.body.first ?? 0)
+            guard regionNames.indices.contains(target), [10, 11].contains(request.body.count) else { return }
+            let nameBytes = request.body.suffix(10)
+            regionNames[target] = try ProtocolDecoder.decodeRegionName(Data(nameBytes))
+            response = Data([0])
         case .readBSSSettings: response = Data([0]) + ProtocolEncoder.encodeBeaconSettings(.empty())
         case .setTime: response = Data([0])
         case .registerNotification: return
@@ -149,6 +168,63 @@ final class SimulatorReconnectTests: XCTestCase {
         link.publishHeadsetAudio(false)
         try await waitUntil { manager.isConnected }
         XCTAssertFalse(manager.isBluetoothAudioConnected)
+    }
+
+    func testSixConsecutiveLinkLossesRestoreTheLatestRadioAudioStatus() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let controller = try XCTUnwrap(manager.radioController)
+
+        for attempt in 1...6 {
+            link.interrupt()
+            XCTAssertFalse(manager.isConnected)
+            let reportsAudio = attempt.isMultiple(of: 2)
+            link.publishHeadsetAudio(reportsAudio)
+            try await waitUntil { manager.isConnected }
+            XCTAssertEqual(link.attempts.count, attempt + 1)
+            XCTAssertTrue(manager.radioController === controller)
+            XCTAssertEqual(manager.isBluetoothAudioConnected, reportsAudio)
+        }
+    }
+
+    func testRenamingAnInactiveGroupLeavesTheActiveGroupUntouched() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let controller = try XCTUnwrap(manager.radioController)
+        try await controller.setRegionName(1, name: "123456789é")
+        XCTAssertEqual(link.regionNames, ["Group One", "123456789"])
+        XCTAssertEqual(link.regionWrites, [1, 0])
+        XCTAssertEqual(manager.activeRegionIndex, 0)
+        XCTAssertEqual(controller.regionNames[1], "123456789")
+    }
+
+    func testNegativeMemoryGroupNeverSendsACommand() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        do {
+            try await radio.setRegion(-1)
+            XCTFail("A negative region must be rejected.")
+        } catch {}
+        XCTAssertTrue(link.regionWrites.isEmpty)
+        XCTAssertEqual(manager.activeRegionIndex, 0)
+    }
+
+    func testChannelReadRejectsReplyForAnotherSlot() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let command = CommandConnection(bleConnection: link)
+        try await command.connect()
+        link.mismatchedChannelID = 1
+        do {
+            _ = try await command.getChannel(0)
+            XCTFail("A reply for slot 1 must never satisfy a slot 0 request.")
+        } catch ProtocolError.invalidReply {}
     }
 
     private func makeFixture() -> (RadioManager, RadioLinkFixture, UUID) {

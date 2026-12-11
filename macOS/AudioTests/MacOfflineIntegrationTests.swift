@@ -188,6 +188,88 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertFalse(session.audio.transmitting)
     }
 
+    func testASecondDisconnectDuringAudioReopenKeepsTheLatestOutput() async throws {
+        let peer = MacOfflineRadio(supportsAudio: true)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        let routing = try XCTUnwrap(session.audio.outputRouting)
+        let previousUID = routing.selectedUID
+        defer {
+            peer.releaseHeldAudioOpen()
+            routing.select(previousUID)
+            session.disconnect()
+        }
+        await session.audio.enable()
+        XCTAssertTrue(session.audio.enabled)
+
+        peer.holdNextAudioOpen = true
+        peer.disconnect()
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !peer.hasHeldAudioOpen, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(peer.hasHeldAudioOpen)
+        let switchedUID = "fixture-reconnect-output"
+        routing.select(switchedUID)
+        let switchedOutput = MacAudioOutputRouting.Device(id: switchedUID, objectID: 91, name: "Fixture output")
+        routing.updateDevices([switchedOutput], defaultOutputID: nil)
+        peer.disconnect()
+        peer.releaseHeldAudioOpen()
+        try await waitForReady(session, includingAudio: true)
+
+        XCTAssertEqual(peer.connectionAttempts.count, 3)
+        XCTAssertEqual(peer.audioOpenCount, 3)
+        XCTAssertEqual(routing.current, switchedOutput)
+        XCTAssertFalse(session.transmitArmed)
+    }
+
+    func testDisablingAudioDuringControlRetryKeepsPlaybackOff() async throws {
+        let peer = MacOfflineRadio(supportsAudio: true)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        await session.audio.enable()
+        XCTAssertTrue(session.audio.enabled)
+        peer.disconnect()
+        session.audio.disable()
+        try await waitForReady(session)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(session.audio.enabled)
+        XCTAssertEqual(peer.audioOpenCount, 1)
+    }
+
+    func testRadioDrivenMemoryGroupChangeReloadsIdenticalSlotsFromNewGroup() async throws {
+        let peer = MacOfflineRadio()
+        let highSlot = Channel(channelID: 29, txMod: .fm, txFreq: 146.550, rxMod: .fm, rxFreq: 146.550,
+                               txSubAudio: nil, rxSubAudio: nil, scan: false, txAtMaxPower: false,
+                               talkAround: false, bandwidth: .narrow, preDeEmphBypass: false, sign: false,
+                               txAtMedPower: false, txDisable: true, fixedFreq: false, fixedBandwidth: false,
+                               fixedTxPower: false, mute: false, name: "Group One")
+        peer.setMemoryFixture(highSlot, region: 0)
+        var nextGroupSlot = highSlot
+        nextGroupSlot.channelID = 4
+        nextGroupSlot.name = "Group Two"
+        peer.setMemoryFixture(nextGroupSlot, region: 1)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        XCTAssertTrue(session.memoryChannels.contains { $0.channelID == 29 })
+
+        peer.groupChangeBeforeNextChannelReply = (region: 1, selectedSlot: 4)
+        session.refreshChannels()
+        try await waitForReady(session)
+        XCTAssertEqual(session.activeRegion, 1)
+        XCTAssertFalse(session.memoryChannels.contains { $0.channelID == 29 })
+        XCTAssertFalse(session.memoryChannels.contains { $0.name == "Local Test" })
+        XCTAssertEqual(session.channel(for: .a)?.name, "Group Two")
+        XCTAssertEqual(session.settings?.channelA, 4)
+        let nameDeadline = ContinuousClock.now + .seconds(1)
+        while session.regionNames.last != "Fixture 2", ContinuousClock.now < nameDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(session.regionNames, ["Fixture 1", "Fixture 2"])
+    }
+
     func testCancellingPendingReconnectKeepsTheControlLinkClosed() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])

@@ -851,6 +851,7 @@ public class CommandConnection: BLEConnectionDelegate {
             throw ProtocolError.invalidReply
         }
         
+        guard channel.channelID == channelID else { throw ProtocolError.invalidReply }
         return channel
     }
     

@@ -68,7 +68,7 @@ struct MacAudioConsoleView: View {
                     }
                     Spacer()
                     if audio.connecting { ProgressView().controlSize(.small) }
-                    if audio.enabled {
+                    if audio.receiveRequested, session.connected || session.connecting {
                         Button("Disable Audio", systemImage: "waveform") { audio.disable() }
                     }
                 }

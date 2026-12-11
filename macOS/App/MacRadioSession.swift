@@ -49,6 +49,9 @@ final class MacRadioSession {
     private let client: MacCommandClient
     private var connectionTask: Task<Void, Never>?
     private var channelTask: Task<Void, Never>?
+    private var channelLoadID: UUID?
+    private var channelGroupID = UUID()
+    private var refreshGroupSettings = false
     private var batteryTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var transportCleanup: Task<Void, Never>?
@@ -228,6 +231,9 @@ final class MacRadioSession {
     }
 
     private func clearRadioState() {
+        channelLoadID = nil
+        channelGroupID = UUID()
+        refreshGroupSettings = false
         loadingChannels = false; performingCommand = false
         deviceInfo = nil; settings = nil; status = nil; frequencyRanges = nil
         channels.removeAll(); regionNames.removeAll(); battery = "--"; channelLoadMessage = ""
@@ -250,9 +256,8 @@ final class MacRadioSession {
     private func handleDisconnect(_ error: Error?) {
         guard connected || connecting else { return }
         let wasReady = connected
-        let restoreReceiveAudio = audio.enabled
         connected = false; transmitArmed = false
-        audio.reset()
+        audio.reset(preservingReceiveRequest: autoReconnect && !manualDisconnect)
         channelTask?.cancel(); batteryTask?.cancel()
         clearRadioState()
         if wasReady {
@@ -277,8 +282,8 @@ final class MacRadioSession {
                     try await Task.sleep(for: .milliseconds(attempt == 1 ? 350 : attempt * 750))
                     guard self.epoch == token, !self.manualDisconnect, self.autoReconnect else { return }
                     try await self.establish(radio, token: token)
-                    if restoreReceiveAudio, self.epoch == token, self.connected, self.link.supportsAudio {
-                        await self.audio.enable()
+                    if self.epoch == token, self.connected, self.link.supportsAudio {
+                        await self.audio.resumeReceive()
                     }
                     return
                 } catch {
@@ -289,6 +294,7 @@ final class MacRadioSession {
             }
             guard self.epoch == token else { return }
             self.connecting = false
+            self.audio.disable()
             self.connectionMessage = "Reconnect paused. Choose a radio to try again."
             self.record("Automatic reconnect paused after three attempts.")
         }
@@ -298,41 +304,82 @@ final class MacRadioSession {
         guard connected, !loadingChannels, !audio.transmitting, let info = deviceInfo else { return }
         loadingChannels = true
         let token = epoch
+        let groupID = channelGroupID
+        let loadID = UUID()
+        channelLoadID = loadID
         channelTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.channelLoadID == loadID {
+                    self.channelLoadID = nil
+                    self.loadingChannels = false
+                    if self.epoch == token, self.channelGroupID != groupID { self.refreshChannels() }
+                }
+            }
+            if self.refreshGroupSettings,
+               let raw = try? await self.client.request(.readSettings),
+               self.epoch == token, self.channelGroupID == groupID,
+               let settings = try? ProtocolDecoder.decodeSettings(raw) {
+                self.settings = settings
+                self.refreshGroupSettings = false
+                self.memorySelection.remember(settings.channelA, region: self.activeRegion, side: .a)
+                self.memorySelection.remember(settings.channelB, region: self.activeRegion, side: .b)
+            }
+            guard !Task.isCancelled, self.epoch == token, self.channelGroupID == groupID else { return }
             let count = min(30, max(0, info.channelCount))
-            let selected = [self.status?.currChID, self.settings?.channelA, self.settings?.channelB].compactMap { $0 }
-            var ids = [Int]()
-            for id in selected + Array(0..<count) where !ids.contains(id) { ids.append(id) }
+            var seen = Set<Int>()
+            let selected = [self.status?.currChID, self.settings?.channelA, self.settings?.channelB]
+                .compactMap { $0 }.filter { seen.insert($0).inserted }
+            let ids = selected + (0..<count).filter { seen.insert($0).inserted }
             var failures = 0
             for (index, id) in ids.enumerated() {
-                guard !Task.isCancelled, self.epoch == token, self.connected else { return }
-                // Do not keep flooding the radio when audio is enabled mid-refresh.
+                guard !Task.isCancelled, self.epoch == token, self.channelGroupID == groupID else { return }
                 if self.audio.enabled && index >= selected.count { break }
                 do {
-                    let data = try await self.client.request(.readRFCh, body: ProtocolEncoder.encodeReadChannel(id))
-                    guard !Task.isCancelled, self.epoch == token, self.connected else { return }
-                    let channel = try ProtocolDecoder.decodeChannel(data, supportsDMR: info.supportsDMR)
-                    if let position = self.channels.firstIndex(where: { $0.channelID == channel.channelID }) { self.channels[position] = channel }
-                    else { self.channels.append(channel); self.channels.sort { $0.channelID < $1.channelID } }
+                    let (_, channel) = try await self.readMemory(id)
+                    guard !Task.isCancelled, self.epoch == token, self.channelGroupID == groupID else { return }
+                    self.storeChannel(channel)
                 } catch is CancellationError { return }
                 catch { failures += 1 }
                 self.channelLoadMessage = "Loaded \(self.channels.count) channels"
             }
-            guard self.epoch == token else { return }
+            guard self.epoch == token, self.channelGroupID == groupID else { return }
             self.loadingChannels = false
             self.channelLoadMessage = "Loaded \(self.channels.count) channels" + (failures > 0 ? "; \(failures) failed. Refresh to retry." : "")
             if !self.audio.enabled {
                 for index in self.regionNames.indices {
-                    guard !Task.isCancelled, self.epoch == token, self.connected, !self.audio.enabled else { return }
-                    if let data = try? await self.client.request(.readRegionName, body: ProtocolEncoder.encodeReadRegionName(index), timeoutBehavior: .quarantineCommand),
-                       self.epoch == token, self.regionNames.indices.contains(index),
-                       let name = try? ProtocolDecoder.decodeRegionName(data), !name.isEmpty {
+                    guard !Task.isCancelled, self.channelLoadID == loadID, self.channelGroupID == groupID,
+                          self.connected, !self.audio.enabled else { return }
+                    if let name = try? await self.readRegionName(index),
+                       self.epoch == token, self.regionNames.indices.contains(index), !name.isEmpty {
                         self.regionNames[index] = name
                     }
                 }
             }
         }
+    }
+
+    private func readRegionName(_ index: Int) async throws -> String {
+        let payload = try await client.request(.readRegionName, body: ProtocolEncoder.encodeReadRegionName(index),
+                                               timeoutBehavior: .quarantineCommand)
+        // The indexed reply has one slot byte followed by ten name bytes.
+        if payload.count == 11 {
+            guard payload.first == UInt8(index) else { throw MacRadioError.invalidPacket }
+            return try ProtocolDecoder.decodeRegionName(Data(payload.dropFirst()))
+        }
+        return try ProtocolDecoder.decodeRegionName(payload)
+    }
+
+    private func updateStatus(_ status: Status, settingsRefreshed: Bool = false) {
+        let previousRegion = self.status?.currRegion
+        self.status = status
+        guard let previousRegion, previousRegion != status.currRegion else { return }
+        channelGroupID = UUID()
+        refreshGroupSettings = !settingsRefreshed
+        if refreshGroupSettings { settings = nil }
+        channels.removeAll()
+        transmitArmed = false
+        refreshChannels()
     }
 
     func selectChannel(_ id: Int, side: MacChannelSide = .a) async {
@@ -344,7 +391,7 @@ final class MacRadioSession {
             }
             _ = try await self.client.request(.writeSettings, body: raw)
             self.settings = try ProtocolDecoder.decodeSettings(raw)
-            self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
+            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
             self.memorySelection.remember(id, region: self.activeRegion, side: side)
         }
     }
@@ -355,7 +402,7 @@ final class MacRadioSession {
             let raw = try SettingsPatch.apply(to: current, update: update)
             _ = try await self.client.request(.writeSettings, body: raw)
             self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
-            self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
+            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
         }
     }
 
@@ -365,8 +412,7 @@ final class MacRadioSession {
         await perform {
             _ = try await self.client.request(.setRegion, body: ProtocolEncoder.encodeSetRegion(region))
             self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
-            self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
-            self.channels.removeAll()
+            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)), settingsRefreshed: true)
             if let settings = self.settings {
                 self.memorySelection.remember(settings.channelA, region: self.activeRegion, side: .a)
                 self.memorySelection.remember(settings.channelB, region: self.activeRegion, side: .b)
@@ -402,7 +448,7 @@ final class MacRadioSession {
             }
             _ = try await self.client.request(.writeSettings, body: raw)
             self.settings = try ProtocolDecoder.decodeSettings(raw)
-            self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
+            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
         }
     }
 
@@ -428,7 +474,7 @@ final class MacRadioSession {
             }
             _ = try await self.client.request(.writeSettings, body: raw)
             self.settings = try ProtocolDecoder.decodeSettings(raw)
-            self.status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
+            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
             if !scanning { self.doubleBeforeScan = nil }
         }
     }
@@ -483,13 +529,14 @@ final class MacRadioSession {
         }
         let session = epoch
         let region = activeRegion
+        let groupID = channelGroupID
         performingCommand = true
         defer { if epoch == session { performingCommand = false } }
         var drafts = [Channel]()
         for row in rows {
-            try requireBulkGroup(region, session: session)
+            try requireBulkGroup(region, session: session, groupID: groupID)
             let (_, original) = try await readMemory(row.id)
-            try requireBulkGroup(region, session: session)
+            try requireBulkGroup(region, session: session, groupID: groupID)
             let channel = try row.applying(to: original)
             try validateBulkChannel(channel)
             drafts.append(channel)
@@ -508,18 +555,19 @@ final class MacRadioSession {
         let session = epoch
         performingCommand = true
         defer { if epoch == session { performingCommand = false } }
+        let groupID = channelGroupID
         for row in plan.rows.dropFirst(start) {
             if shouldStop() { return }
             do {
-                try requireBulkGroup(plan.region, session: session)
+                try requireBulkGroup(plan.region, session: session, groupID: groupID)
                 let (raw, original) = try await readMemory(row.id)
                 let expected = try row.applying(to: original)
                 try validateBulkChannel(expected)
-                try requireBulkGroup(plan.region, session: session)
+                try requireBulkGroup(plan.region, session: session, groupID: groupID)
                 let payload = try MacChannelImport.patch(raw, from: original, to: expected)
                 if payload != raw { _ = try await client.request(.writeRFCh, body: payload) }
                 let (_, actual) = try await readMemory(row.id)
-                try requireBulkGroup(plan.region, session: session)
+                try requireBulkGroup(plan.region, session: session, groupID: groupID)
                 storeChannel(actual)
                 guard ProtocolEncoder.encodeChannel(actual) == ProtocolEncoder.encodeChannel(expected) else {
                     throw MacRadioError.unsupported("Readback differed from the requested channel.")
@@ -531,8 +579,8 @@ final class MacRadioSession {
         }
     }
 
-    private func requireBulkGroup(_ region: Int, session: UUID) throws {
-        guard connected, epoch == session, activeRegion == region else {
+    private func requireBulkGroup(_ region: Int, session: UUID, groupID: UUID) throws {
+        guard connected, epoch == session, channelGroupID == groupID, activeRegion == region else {
             throw MacRadioError.unsupported("The connection or memory group changed.")
         }
     }
@@ -579,18 +627,18 @@ final class MacRadioSession {
     }
 
     private func handleEvent(_ message: ProtocolMessage) {
-        guard message.commandGroup == .basic, message.command == BasicCommand.eventNotification.rawValue,
+        guard connected, link.controlIsConnected,
+              message.commandGroup == .basic, message.command == BasicCommand.eventNotification.rawValue,
               let kind = message.body.first else { return }
         let data = Data(message.body.dropFirst())
         do {
             switch EventType(rawValue: kind) {
-            case .htStatusChanged: status = try ProtocolDecoder.decodeStatus(data)
+            case .htStatusChanged: try updateStatus(ProtocolDecoder.decodeStatus(data))
             case .htSettingsChanged: settings = try ProtocolDecoder.decodeSettings(data)
             case .htChChanged:
                 let channel = try ProtocolDecoder.decodeChannel(data, supportsDMR: deviceInfo?.supportsDMR == true)
                 storeChannel(channel)
             case .dataRxd, .dataTxd:
-                guard connected, link.controlIsConnected else { return }
                 let fragment = try ProtocolDecoder.decodeTncDataFragment(data)
                 let packet = kind == EventType.dataRxd.rawValue ? receivedAssembler.append(fragment) : transmittedAssembler.append(fragment)
                 if let packet {

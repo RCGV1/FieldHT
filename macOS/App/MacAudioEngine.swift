@@ -334,6 +334,7 @@ final class AudioDSPWorker: MacAudioProcessing, @unchecked Sendable {
 @MainActor @Observable
 final class MacAudioEngine {
     private(set) var enabled = false
+    private(set) var receiveRequested = false
     private(set) var connecting = false
     private(set) var transmitting = false
     private(set) var stopping = false
@@ -396,8 +397,9 @@ final class MacAudioEngine {
         transport.installAudioReceiver { [weak worker] bytes in worker?.receive(bytes) }
         transport.onAudioClose = { [weak self] _ in
             guard let self else { return }
-            let recoverReceive = self.enabled && !self.transmitting && self.transport.controlIsConnected
-            self.reset()
+            let controlIsConnected = self.transport.controlIsConnected
+            let recoverReceive = self.receiveRequested && !self.transmitting && controlIsConnected
+            self.reset(preservingReceiveRequest: recoverReceive || !controlIsConnected)
             guard recoverReceive else { return }
             let token = self.enableID
             self.connecting = true
@@ -405,7 +407,7 @@ final class MacAudioEngine {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                 guard let self, self.enableID == token, self.transport.controlIsConnected else { return }
                 self.connecting = false
-                await self.enable()
+                await self.resumeReceive()
             }
         }
         worker?.onReceive = { [weak self] level, statistics, id in Task { @MainActor in
@@ -461,7 +463,13 @@ final class MacAudioEngine {
     }
 
     func enable() async {
-        guard !Task.isCancelled, !connecting else { return }
+        guard !Task.isCancelled else { return }
+        receiveRequested = true
+        await resumeReceive()
+    }
+
+    func resumeReceive() async {
+        guard receiveRequested, !Task.isCancelled, !connecting, !enabled, transport.controlIsConnected else { return }
         connecting = true; error = nil
         let token = UUID(); enableID = token
         defer { if enableID == token { connecting = false } }
@@ -478,6 +486,11 @@ final class MacAudioEngine {
     }
 
     func disable() {
+        receiveRequested = false
+        stopAudio()
+    }
+
+    private func stopAudio() {
         recoveryTask?.cancel(); recoveryTask = nil
         enableID = UUID(); connecting = false
         stopTransmitting()
@@ -489,8 +502,10 @@ final class MacAudioEngine {
         // Keep the second RFCOMM channel open; closing just audio can also tear down control.
     }
 
-    func reset() {
-        disable(); generation = UUID(); preparationID = nil
+    func reset(preservingReceiveRequest: Bool = false) {
+        if !preservingReceiveRequest { receiveRequested = false }
+        stopAudio()
+        generation = UUID(); preparationID = nil
         preparing = false; transmitting = false; connecting = false; stopping = false
         transmitKind = nil; transmitStartedAt = nil
         inputMeter = MeterSnapshot(); ptt.cancel()
