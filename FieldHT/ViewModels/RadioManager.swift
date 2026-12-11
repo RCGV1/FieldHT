@@ -360,7 +360,7 @@ public class RadioManager: ObservableObject {
                     return
                 }
 
-                self.connectionError = error.localizedDescription
+                self.connectionError = BLEError.normalizePairingError(error).localizedDescription
                 self.isConnecting = false
                 self.radioController = nil
                 self.cancellables.removeAll()
@@ -499,14 +499,21 @@ public class RadioManager: ObservableObject {
         lastMemoryChannelAIndex = nil
         lastMemoryChannelBIndex = nil
 
-        if let error {
-            connectionError = error.localizedDescription
-        }
+        let failure = error.map { BLEError.normalizePairingError($0) }
+        connectionError = failure?.localizedDescription
 
         recordConnectionNote(category: "radio_transport_disconnected", message: "Radio transport disconnected", fields: [
             "device_uuid": connectionControllerDeviceUUID?.uuidString ?? lastPairedDeviceUUID?.uuidString ?? "unknown",
             "error": error?.localizedDescription ?? "nil"
         ])
+
+        if (failure as? BLEError) == .pairingRequired {
+            isRadioReconnectPaused = true
+            isAutoReconnecting = false
+            reconnectAttempt = 0
+            updateIdleTimerForCapture()
+            return
+        }
 
         if autoReconnectEnabled, let uuid = lastPairedDeviceUUID {
             startAutoReconnect(to: uuid)
@@ -608,6 +615,13 @@ public class RadioManager: ObservableObject {
                     self.isConnecting = false
                     self.cancellables.removeAll()
                     self.updateIdleTimerForCapture()
+
+                    let failure = BLEError.normalizePairingError(error)
+                    if (failure as? BLEError) == .pairingRequired {
+                        self.isRadioReconnectPaused = true
+                        self.connectionError = failure.localizedDescription
+                        break
+                    }
 
                     self.connectionError = "Connection lost. Reconnecting..."
 

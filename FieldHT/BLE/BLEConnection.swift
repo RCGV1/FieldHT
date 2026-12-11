@@ -16,6 +16,7 @@ public enum BLEError: LocalizedError {
     case bluetoothUnavailable
     case bluetoothPoweredOff
     case bluetoothUnauthorized
+    case pairingRequired
     case connectionFailed
     case connectionTimeout
     case serviceNotFound
@@ -31,6 +32,8 @@ public enum BLEError: LocalizedError {
             return "Bluetooth is off. Turn it on to reconnect to your radio."
         case .bluetoothUnauthorized:
             return "Bluetooth access is denied. Allow FieldHT to use Bluetooth in Settings."
+        case .pairingRequired:
+            return "Bluetooth pairing is required. Put the radio in pairing mode and reconnect."
         case .connectionFailed:
             return "Connection failed"
         case .connectionTimeout:
@@ -41,6 +44,22 @@ public enum BLEError: LocalizedError {
             return "Required characteristic not found"
         }
     }
+
+    static func normalizePairingError(_ error: Error) -> Error {
+        let detail = error as NSError
+        if detail.domain == CBATTErrorDomain {
+            switch CBATTError.Code(rawValue: detail.code) {
+            case .insufficientAuthentication, .insufficientEncryption, .insufficientEncryptionKeySize:
+                return BLEError.pairingRequired
+            default: break
+            }
+        }
+        if detail.domain == CBErrorDomain, detail.code == CBError.Code.peerRemovedPairingInformation.rawValue {
+            return BLEError.pairingRequired
+        }
+        return error
+    }
+
 }
 
 // MARK: - BLE Connection
@@ -426,7 +445,8 @@ public class BLEConnection: NSObject {
         failConnect(CancellationError())
     }
 
-    private func failConnect(_ error: Error) {
+    private func failConnect(_ reportedError: Error) {
+        let error = BLEError.normalizePairingError(reportedError)
         let wasReady = didReachReadyState
         let wasRequested = didRequestDisconnect
         connectTimeoutTask?.cancel()
@@ -856,6 +876,10 @@ extension BLEConnection: CBPeripheralDelegate {
         #if DEBUG
         if characteristic === kissCharacteristic {
             kissReceiver.setSubscribed(error == nil && characteristic.isNotifying)
+            if let error {
+                let detail = BLEError.normalizePairingError(error).localizedDescription
+                print("[KISS-RX] Subscription failed: \(detail)")
+            }
             return
         }
         #endif

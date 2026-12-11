@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import CoreBluetooth
 import Foundation
 import XCTest
 @testable import FieldHT
@@ -25,10 +26,10 @@ private final class RadioLinkFixture: BLEConnection {
         ready = false
     }
 
-    func interrupt() {
+    func interrupt(error: Error = BLEError.notConnected) {
         ready = false
-        delegate?.connectionDidDisconnect(self, error: BLEError.notConnected)
-        radioManager?.handleTransportDidDisconnect(error: BLEError.notConnected)
+        delegate?.connectionDidDisconnect(self, error: error)
+        radioManager?.handleTransportDidDisconnect(error: error)
     }
 
     func publishHeadsetAudio(_ connected: Bool) {
@@ -102,6 +103,27 @@ final class SimulatorReconnectTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(failed[2] - failed[1], .milliseconds(490))
         XCTAssertEqual(manager.lastPairedDeviceUUID, id)
         XCTAssertTrue(manager.autoReconnectEnabled)
+    }
+
+    func testAuthenticationFailurePausesWithoutForgettingTheRadio() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+
+        link.interrupt(error: NSError(domain: CBATTErrorDomain, code: CBATTError.Code.insufficientAuthentication.rawValue))
+        manager.handleTransportBluetoothAvailable()
+        XCTAssertTrue(manager.isRadioReconnectPaused)
+        XCTAssertFalse(manager.isAutoReconnecting)
+        XCTAssertFalse(manager.isConnected)
+        XCTAssertTrue(manager.autoReconnectEnabled)
+        XCTAssertEqual(manager.lastPairedDeviceUUID, id)
+        XCTAssertTrue(manager.connectionError?.localizedCaseInsensitiveContains("pairing") == true)
+
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        XCTAssertEqual(link.attempts.count, 2)
+        XCTAssertNil(manager.connectionError)
     }
 
     func testBluetoothOffWaitsForAvailabilityAndReusesTheController() async throws {
