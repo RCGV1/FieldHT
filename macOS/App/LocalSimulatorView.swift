@@ -45,7 +45,7 @@ struct LocalSimulatorView: View {
     @State private var pendingAccepted = false
     private var endpoint: URL {
         let setting = ProcessInfo.processInfo.environment["FIELDHT_LOCAL_SIMULATOR_PORT"]
-        let port = setting.flatMap(UInt16.init).flatMap { $0 >= 1024 ? $0 : nil } ?? 8765
+        let port = setting.flatMap(UInt16.init).flatMap { $0 >= 1024 ? $0 : nil } ?? 8770
         return URL(string: "http://127.0.0.1:\(port)/v1/panel")!
     }
 
