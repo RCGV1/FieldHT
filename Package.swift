@@ -19,7 +19,7 @@ let package = Package(
                       "Protocol/README.md", "Protocol/MessageEncoder.swift", "Command/AsyncSemaphore.swift"],
             sources: ["Models/APRSSymbol.swift", "Models/BeaconSettings.swift", "Models/Channel.swift", "Models/DeviceInfo.swift",
                       "Models/PF.swift", "Models/Position.swift", "Models/Settings.swift", "Models/Status.swift",
-                      "Models/TncDataFragment.swift", "Models/RadioMaintenance.swift", "Protocol/APRSFrame.swift", "Protocol/KISSReceiver.swift", "Protocol/Bitfield.swift",
+                      "Models/TncDataFragment.swift", "Models/RadioMaintenance.swift", "Protocol/APRSFrame.swift", "Protocol/KISSReceiver.swift", "Protocol/StartupText.swift", "Protocol/Bitfield.swift",
                       "Protocol/ProtocolConstants.swift", "Protocol/ProtocolDecoder.swift", "Protocol/ProtocolEncoder.swift",
                       "Protocol/ProtocolError.swift", "Command/RadioMessage.swift", "Command/EventMessage.swift", "Support/RadioPresentation.swift"]
         ),
@@ -30,7 +30,7 @@ let package = Package(
             exclude: ["Assets.xcassets", "BLE", "Command", "Data", "Examples", "FieldHTApp.swift", "Info.plist",
                       "Intents", "LiveActivity", "Models", "Protocol", "RadioController.swift", "Satellite",
                       "Services", "SpeakerMicController.swift", "Support", "ViewModels", "Views"],
-            sources: ["SharedUI/APRSSymbolPicker.swift"],
+            sources: ["SharedUI/APRSSymbolPicker.swift", "SharedUI/StartupTextEditor.swift"],
             resources: [.copy("Resources/APRSSymbols")]
         ),
         .target(

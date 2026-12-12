@@ -13,6 +13,7 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionWrites: [UInt8] = []
     var mismatchedChannelID: Int?
     private(set) var regionNames = ["Group One", "Group Two"]
+    private var startup = Data()
     private var status = Data([0x81, 0, 0x60, 0])
 
     override func connect() async throws {
@@ -70,6 +71,10 @@ private final class RadioLinkFixture: BLEConnection {
             let nameBytes = request.body.suffix(10)
             regionNames[target] = try ProtocolDecoder.decodeRegionName(Data(nameBytes))
             response = Data([0])
+        case .getMSG: response = Data([0]) + startup
+        case .setMSG:
+            startup = request.body.count.isMultiple(of: 2) ? request.body : request.body + Data([0])
+            response = Data([0])
         case .readBSSSettings: response = Data([0]) + ProtocolEncoder.encodeBeaconSettings(.empty())
         case .setTime: response = Data([0])
         case .registerNotification: return
@@ -83,6 +88,20 @@ private final class RadioLinkFixture: BLEConnection {
 
 @MainActor
 final class SimulatorReconnectTests: XCTestCase {
+    func testStartupTextRoundTripsFromMissingRecordThroughTheCommandConnection() async throws {
+        let (manager, _, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let initial = try await radio.readStartupText()
+        XCTAssertTrue(initial.text.isEmpty)
+        XCTAssertEqual(initial.color, 0)
+        let saved = try await radio.saveStartupText("Field", replacing: initial)
+        XCTAssertEqual(saved.text, "Field")
+        XCTAssertEqual(saved.color, 0)
+    }
+
     func testRepeatedBluetoothAvailableSignalKeepsRetryBudget() async throws {
         let (manager, link, id) = makeFixture()
         defer { manager.disconnect() }

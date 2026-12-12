@@ -51,6 +51,15 @@ struct SettingsView: View {
                     Label("Radio Setup", systemImage: "gearshape.2")
                 }
 
+                if let radio = radioManager.radioController,
+                   StartupText.supports(firmwareVersion: radio.deviceInfo.firmwareVersion) {
+                    NavigationLink {
+                        StartupTextEditor(read: radio.readStartupText, save: radio.saveStartupText)
+                    } label: {
+                        Label("Startup Text", systemImage: "text.alignleft")
+                    }
+                }
+
                 NavigationLink {
                     AudioSettingsView(viewModel: viewModel)
                 } label: {

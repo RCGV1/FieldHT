@@ -966,11 +966,20 @@ public class CommandConnection: BLEConnectionDelegate {
         try await readPayload(.readBSSSettings, body: Data([2]))
     }
 
-    private func readPayload(_ command: BasicCommand, body: Data) async throws -> Data {
+    func readStartupText() async throws -> StartupText {
+        try StartupText(record: await readPayload(.getMSG, body: Data(), failure: "Could not read startup text"))
+    }
+
+    func writeStartupText(_ body: Data) async throws {
+        let reply = try await readPayload(.setMSG, body: body, failure: "Could not write startup text")
+        guard reply.isEmpty else { throw StartupText.Failure.unexpectedReply }
+    }
+
+    private func readPayload(_ command: BasicCommand, body: Data, failure: String = "Failed to read radio backup data") async throws -> Data {
         let reply = try await sendCommandAndWaitForReply(commandGroup: .basic, command: command.rawValue, body: body, raw: true)
         guard case .rawReply(let message) = reply else { throw ProtocolError.invalidReply }
         let status = try decodeReplyStatus(message.body)
-        guard status == .success else { throw ProtocolError.commandFailed(status, "Failed to read radio backup data") }
+        guard status == .success else { throw ProtocolError.commandFailed(status, failure) }
         return Data(message.body.dropFirst())
     }
 

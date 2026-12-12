@@ -7,6 +7,53 @@ import FieldHTMacCore
 
 @MainActor
 final class MacOfflineIntegrationTests: XCTestCase {
+    func testStartupTextPreservesColorAndVerifiesReadback() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let initial = try await session.readStartupText()
+        XCTAssertEqual(initial.text, "K06CNT")
+        XCTAssertEqual(initial.color, 0x12345678)
+
+        peer.ignoreNextStartupWrite = true
+        do {
+            _ = try await session.saveStartupText("Field", replacing: initial)
+            XCTFail("A write acknowledgement alone must not count as success")
+        } catch StartupText.Failure.unconfirmed {}
+
+        let verified = try await session.saveStartupText("Field", replacing: initial)
+        XCTAssertEqual(verified.text, "Field")
+        XCTAssertEqual(verified.color, initial.color)
+        do {
+            _ = try await session.saveStartupText("Old editor", replacing: initial)
+            XCTFail("An outdated editor must not overwrite the current message")
+        } catch StartupText.Failure.changed {}
+
+        session.disconnect()
+        try await connect(session)
+        let reloaded = try await session.readStartupText()
+        XCTAssertEqual(reloaded, verified)
+        let cleared = try await session.saveStartupText("", replacing: reloaded)
+        XCTAssertTrue(cleared.text.isEmpty)
+        XCTAssertEqual(cleared.color, initial.color)
+    }
+
+    func testStartupTextCanBeSetWhenRadioHasNoRecord() async throws {
+        let peer = MacOfflineRadio(startupRecord: Data())
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        let initial = try await session.readStartupText()
+        XCTAssertTrue(initial.text.isEmpty)
+        XCTAssertEqual(initial.color, 0)
+
+        let saved = try await session.saveStartupText("Field", replacing: initial)
+        XCTAssertEqual(saved.text, "Field")
+        XCTAssertEqual(saved.color, 0)
+    }
+
     func testAPRSIdentityRequiresActualReadbackAndSurvivesReconnect() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])

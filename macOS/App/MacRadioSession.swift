@@ -599,6 +599,31 @@ final class MacRadioSession {
         }
     }
 
+    func readStartupText() async throws -> StartupText {
+        let token = epoch
+        guard connected else { throw MacRadioError.notConnected }
+        let payload = try await client.request(.getMSG, timeoutBehavior: .quarantineCommand)
+        guard connected, token == epoch else { throw MacRadioError.notConnected }
+        return try StartupText(record: payload)
+    }
+
+    func saveStartupText(_ text: String, replacing previous: StartupText) async throws -> StartupText {
+        guard connected, !performingCommand, !audio.transmitting, !audio.preparing else {
+            throw MacRadioError.unsupported("Finish the current radio operation before saving startup text.")
+        }
+        let token = epoch
+        performingCommand = true
+        defer { if token == epoch { performingCommand = false } }
+        return try await StartupText.save(text, replacing: previous, read: {
+            guard token == self.epoch else { throw MacRadioError.notConnected }
+            return try await self.readStartupText()
+        }, write: { body in
+            guard token == self.epoch, self.connected else { throw MacRadioError.notConnected }
+            let reply = try await self.client.request(.setMSG, body: body)
+            guard reply.isEmpty else { throw StartupText.Failure.unexpectedReply }
+        })
+    }
+
     func readBeaconSettings() async throws -> BeaconSettings {
         let session = epoch
         guard connected else { throw MacRadioError.notConnected }

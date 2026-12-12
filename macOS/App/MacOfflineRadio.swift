@@ -26,6 +26,8 @@ final class MacOfflineRadio: MacSessionTransport {
     private var settings = Settings.empty()
     private var beacon: BeaconSettings
     var ignoreNextBeaconWrite = false
+    var ignoreNextStartupWrite = false
+    private var startupRecord: Data
     var disconnectBeforeBeaconReadback = false
     private var pendingBeaconReadback = false
     var rejectedSlot: Int?
@@ -33,8 +35,9 @@ final class MacOfflineRadio: MacSessionTransport {
     var groupChangeBeforeNextChannelReply: (region: Int, selectedSlot: Int)?
     private(set) var connectionAttempts: [ContinuousClock.Instant] = []
 
-    init(supportsAudio: Bool = false) {
+    init(supportsAudio: Bool = false, startupRecord: Data = Data([0x12, 0x34, 0x56, 0x78]) + Data("K06CNT".utf8)) {
         self.supportsAudio = supportsAudio
+        self.startupRecord = startupRecord
         var initial = BeaconSettings.empty()
         initial.aprsSymbol = "/>"
         initial.smartBeaconMinimumInterval = 0
@@ -175,6 +178,14 @@ final class MacOfflineRadio: MacSessionTransport {
             guard channel.channelID != rejectedSlot else { return Data([4]) }
             channels[region, default: [:]][channel.channelID] = channel
             return Data([0, UInt8(channel.channelID)])
+        case .getMSG:
+            return Data([0]) + startupRecord
+        case .setMSG:
+            if ignoreNextStartupWrite { ignoreNextStartupWrite = false }
+            else {
+                startupRecord = body.count.isMultiple(of: 2) ? body : body + Data([0])
+            }
+            return Data([0])
         case .readBSSSettings:
             pendingBeaconReadback = false
             return Data([0]) + ProtocolEncoder.encodeBeaconSettings(beacon)

@@ -828,6 +828,20 @@ public class RadioController: ObservableObject {
         return try await connection.getPosition()
     }
 
+    @MainActor
+    func readStartupText() async throws -> StartupText {
+        guard isConnected, !isPerformingMaintenance else { throw BLEError.notConnected }
+        return try await connection.readStartupText()
+    }
+
+    @MainActor
+    func saveStartupText(_ text: String, replacing previous: StartupText) async throws -> StartupText {
+        try await StartupText.save(text, replacing: previous, read: readStartupText) { body in
+            guard self.isConnected, !self.isPerformingMaintenance else { throw BLEError.notConnected }
+            try await self.connection.writeStartupText(body)
+        }
+    }
+
     /// Get beacon settings
     public func getBeaconSettings() async throws -> BeaconSettings {
         return try await connection.getBeaconSettings()
