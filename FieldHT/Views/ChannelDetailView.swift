@@ -25,7 +25,7 @@ struct ChannelDetailView: View {
     @State private var talkAround: Bool
     @State private var txDisable: Bool
     @State private var mute: Bool
-    @State private var txPowerHigh: Bool
+    @State private var txPower: ChannelTransmitPower?
     @State private var rxSubAudio: SubAudio?
     @State private var txSubAudio: SubAudio?
     
@@ -56,7 +56,7 @@ struct ChannelDetailView: View {
         _talkAround = State(initialValue: channel.talkAround)
         _txDisable = State(initialValue: channel.txDisable)
         _mute = State(initialValue: channel.mute)
-        _txPowerHigh = State(initialValue: channel.txAtMaxPower)
+        _txPower = State(initialValue: channel.transmitPower)
         _rxSubAudio = State(initialValue: channel.rxSubAudio)
         _txSubAudio = State(initialValue: channel.txSubAudio)
     }
@@ -119,7 +119,7 @@ struct ChannelDetailView: View {
         .onChange(of: talkAround) { _, _ in hasChanges = true }
         .onChange(of: txDisable) { _, _ in hasChanges = true }
         .onChange(of: mute) { _, _ in hasChanges = true }
-        .onChange(of: txPowerHigh) { _, _ in hasChanges = true }
+        .onChange(of: txPower) { _, _ in hasChanges = true }
         .onChange(of: rxSubAudio) { _, _ in hasChanges = true }
         .onChange(of: txSubAudio) { _, _ in hasChanges = true }
         .task { await loadFrequencyRanges() }
@@ -205,14 +205,19 @@ struct ChannelDetailView: View {
                 }
             }
             
-            Toggle("High Power", isOn: $txPowerHigh)
+            Picker("TX Power", selection: $txPower) {
+                if channel.transmitPower == nil { Text("Custom").tag(nil as ChannelTransmitPower?) }
+                ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
+                    Text(power.rawValue).tag(Optional(power))
+                }
+            }
         }
     }
     
     private var tonesSection: some View {
         Section("Tones (Sub-Audio)") {
-            ctcssPicker(label: "RX Tone", selection: $rxSubAudio)
-            ctcssPicker(label: "TX Tone", selection: $txSubAudio)
+            tonePicker(label: "RX Tone", selection: $rxSubAudio, original: channel.rxSubAudio)
+            tonePicker(label: "TX Tone", selection: $txSubAudio, original: channel.txSubAudio)
         }
     }
     
@@ -279,9 +284,19 @@ struct ChannelDetailView: View {
     }
     
     @ViewBuilder
-    private func ctcssPicker(label: String, selection: Binding<SubAudio?>) -> some View {
+    private func tonePicker(label: String, selection: Binding<SubAudio?>, original: SubAudio?) -> some View {
         Picker(label, selection: selection) {
             Text("None").tag(SubAudio?.none)
+            if let original {
+                switch original {
+                case .dcs(let code):
+                    Text("DCS \(code.n)").tag(Optional(original))
+                case .frequency(let freq) where !ctcssFrequencies.contains(freq):
+                    Text(String(format: "%.2f Hz", freq)).tag(Optional(original))
+                default:
+                    EmptyView()
+                }
+            }
             ForEach(ctcssFrequencies, id: \.self) { freq in
                 Text(String(format: "%.1f Hz", freq)).tag(SubAudio?.some(.frequency(freq)))
             }
@@ -300,28 +315,21 @@ struct ChannelDetailView: View {
     
     private var editedChannel: Channel? {
         guard let rx = Double(rxFreq), let tx = Double(txFreq) else { return nil }
-        return Channel(
-            channelID: channel.channelID,
-            txMod: txMod,
-            txFreq: tx,
-            rxMod: txMod == channel.txMod ? channel.rxMod : txMod,
-            rxFreq: rx,
-            txSubAudio: txSubAudio,
-            rxSubAudio: rxSubAudio,
-            scan: scan,
-            txAtMaxPower: txPowerHigh,
-            talkAround: talkAround,
-            bandwidth: bandwidth,
-            preDeEmphBypass: channel.preDeEmphBypass,
-            sign: channel.sign,
-            txAtMedPower: !txPowerHigh,
-            txDisable: txDisable,
-            fixedFreq: channel.fixedFreq,
-            fixedBandwidth: channel.fixedBandwidth,
-            fixedTxPower: channel.fixedTxPower,
-            mute: mute,
-            name: name
-        )
+        var edited = channel
+        edited.name = name
+        edited.rxFreq = rx
+        edited.txFreq = tx
+        edited.txMod = txMod
+        if txMod != channel.txMod { edited.rxMod = txMod }
+        edited.rxSubAudio = rxSubAudio
+        edited.txSubAudio = txSubAudio
+        edited.bandwidth = bandwidth
+        edited.scan = scan
+        edited.talkAround = talkAround
+        edited.txDisable = txDisable
+        edited.mute = mute
+        edited.transmitPower = txPower
+        return edited
     }
 
     private var frequencyIssues: [String] {
@@ -425,7 +433,7 @@ struct ChannelDetailView: View {
                     
                     txMod = .fm
                     bandwidth = .wide
-                    txPowerHigh = true
+                    txPower = .high
                     
                     if name.isEmpty || name == callsign {
                         name = callsign

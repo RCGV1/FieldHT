@@ -85,6 +85,12 @@ public enum SubAudio: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public enum ChannelTransmitPower: String, CaseIterable {
+    case low = "Low"
+    case medium = "Medium"
+    case high = "High"
+}
+
 /// Radio channel configuration
 public struct Channel: Codable, Equatable {
     public var channelID: Int
@@ -108,6 +114,23 @@ public struct Channel: Codable, Equatable {
     public var mute: Bool
     public var name: String
     
+    public var transmitPower: ChannelTransmitPower? {
+        get {
+            switch (txAtMaxPower, txAtMedPower) {
+            case (false, false): .low
+            case (false, true): .medium
+            case (true, false): .high
+            case (true, true): nil
+            }
+        }
+        set {
+            // Keep unknown flag combinations until a stock power level is selected.
+            guard let newValue else { return }
+            txAtMaxPower = newValue == .high
+            txAtMedPower = newValue == .medium
+        }
+    }
+
     public init(
         channelID: Int,
         txMod: ModulationType,

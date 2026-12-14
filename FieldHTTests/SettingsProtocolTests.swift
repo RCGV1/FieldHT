@@ -72,4 +72,32 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(merged.pttReleaseMode, .rogerBeep)
         XCTAssertEqual(merged.beaconMessage, "Unrelated")
     }
+
+    func testChannelPowerAndMixedTonesSurviveRenameAndPowerChanges() throws {
+        var channel = Channel.empty(channelID: 1)
+        channel.rxSubAudio = .dcs(DCS(n: 23))
+        channel.txSubAudio = .frequency(88.5)
+
+        for (high, medium) in [(false, false), (false, true), (true, false), (true, true)] {
+            channel.txAtMaxPower = high
+            channel.txAtMedPower = medium
+            let original = try ProtocolDecoder.decodeChannel(ProtocolEncoder.encodeChannel(channel))
+            var renamed = original
+            renamed.name = "Renamed"
+            renamed.transmitPower = original.transmitPower
+            let confirmed = try ProtocolDecoder.decodeChannel(ProtocolEncoder.encodeChannel(renamed))
+            XCTAssertEqual(confirmed.name, "Renamed")
+            XCTAssertEqual(confirmed.txAtMaxPower, high)
+            XCTAssertEqual(confirmed.txAtMedPower, medium)
+            XCTAssertEqual(confirmed.rxSubAudio, .dcs(DCS(n: 23)))
+            XCTAssertEqual(confirmed.txSubAudio, .frequency(88.5))
+
+            for power in ChannelTransmitPower.allCases {
+                renamed.transmitPower = power
+                let programmed = try ProtocolDecoder.decodeChannel(ProtocolEncoder.encodeChannel(renamed))
+                XCTAssertEqual(programmed.txAtMaxPower, power == .high)
+                XCTAssertEqual(programmed.txAtMedPower, power == .medium)
+            }
+        }
+    }
 }

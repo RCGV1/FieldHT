@@ -9,7 +9,7 @@ struct VFOEditSheet: View {
     @State private var txFreqString: String
     @State private var isSimplex: Bool
     @State private var bandwidth: BandwidthType
-    @State private var txPowerMax: Bool
+    @State private var txPower: ChannelTransmitPower?
     @State private var scan: Bool
 
     init(channel: Channel, onUpdate: @escaping (Channel) -> Void) {
@@ -19,7 +19,7 @@ struct VFOEditSheet: View {
         _txFreqString = State(initialValue: String(format: "%.5f", channel.txFreq))
         _isSimplex = State(initialValue: abs(channel.rxFreq - channel.txFreq) < 0.00001)
         _bandwidth = State(initialValue: channel.bandwidth)
-        _txPowerMax = State(initialValue: channel.txAtMaxPower)
+        _txPower = State(initialValue: channel.transmitPower)
         _scan = State(initialValue: channel.scan)
     }
 
@@ -70,7 +70,12 @@ struct VFOEditSheet: View {
                         Text("Wide (25k)").tag(BandwidthType.wide)
                     }
 
-                    Toggle("High Power", isOn: $txPowerMax)
+                    Picker("TX Power", selection: $txPower) {
+                        if channel.transmitPower == nil { Text("Custom").tag(nil as ChannelTransmitPower?) }
+                        ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
+                            Text(power.rawValue).tag(Optional(power))
+                        }
+                    }
                     Toggle("Scan", isOn: $scan)
                 }
 
@@ -102,7 +107,7 @@ struct VFOEditSheet: View {
             updated.rxFreq = rx
             updated.txFreq = tx
             updated.bandwidth = bandwidth
-            updated.txAtMaxPower = txPowerMax
+            updated.transmitPower = txPower
             updated.scan = scan
             onUpdate(updated)
             dismiss()
