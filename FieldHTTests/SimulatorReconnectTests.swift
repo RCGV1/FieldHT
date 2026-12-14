@@ -14,6 +14,9 @@ private final class RadioLinkFixture: BLEConnection {
     var mismatchedChannelID: Int?
     private(set) var regionNames = ["Group One", "Group Two"]
     private var startup = Data()
+    private var settingsBody = ProtocolEncoder.encodeSettings(.empty())
+    private var beaconBody = ProtocolEncoder.encodeBeaconSettings(.empty())
+    var ignoreNextBeaconWrite = false
     private var status = Data([0x81, 0, 0x60, 0])
 
     override func connect() async throws {
@@ -50,7 +53,11 @@ private final class RadioLinkFixture: BLEConnection {
         let response: Data
         switch command {
         case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, 2, 0])
-        case .readSettings: response = Data([0]) + ProtocolEncoder.encodeSettings(.empty())
+        case .readSettings: response = Data([0]) + settingsBody
+        case .writeSettings:
+            guard request.body.count == settingsBody.count else { throw ProtocolError.invalidReply }
+            settingsBody = request.body
+            response = Data([0])
         case .getHTStatus: response = Data([0]) + status
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
@@ -75,7 +82,12 @@ private final class RadioLinkFixture: BLEConnection {
         case .setMSG:
             startup = request.body.count.isMultiple(of: 2) ? request.body : request.body + Data([0])
             response = Data([0])
-        case .readBSSSettings: response = Data([0]) + ProtocolEncoder.encodeBeaconSettings(.empty())
+        case .readBSSSettings: response = Data([0]) + beaconBody
+        case .writeBSSSettings:
+            guard request.body.count == beaconBody.count else { throw ProtocolError.invalidReply }
+            if ignoreNextBeaconWrite { ignoreNextBeaconWrite = false }
+            else { beaconBody = request.body }
+            response = Data([0])
         case .setTime: response = Data([0])
         case .registerNotification: return
         default: response = Data([1])
@@ -88,6 +100,39 @@ private final class RadioLinkFixture: BLEConnection {
 
 @MainActor
 final class SimulatorReconnectTests: XCTestCase {
+    func testV147DisplayAndPTTReleaseRoundTripThroughTheCommandConnection() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+
+        var settings = try await radio.refreshSettings()
+        settings.screenTimeout = try XCTUnwrap(RadioPresentation.screenTimeoutOptions.first { $0.label == "Never" }).value
+        settings.timeOffset = try XCTUnwrap(RadioPresentation.timeZoneOptions.first { $0.label == "UTC+5:30" }).value
+        try await radio.setSettings(settings)
+        let confirmedSettings = try await radio.refreshSettings()
+        XCTAssertEqual(confirmedSettings.screenTimeout, 31)
+        XCTAssertEqual(confirmedSettings.timeOffset, 35)
+
+        var beacon = try await radio.getBeaconSettings()
+        beacon.setPTTReleaseMode(.rogerBeep)
+        let confirmedBeacon = try await radio.setBeaconSettings(beacon)
+        XCTAssertEqual(confirmedBeacon.pttReleaseMode, .rogerBeep)
+        XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(confirmedBeacon).count, 50)
+        beacon = confirmedBeacon
+        beacon.setPTTReleaseMode(.gps)
+        link.ignoreNextBeaconWrite = true
+        do {
+            _ = try await radio.setBeaconSettings(beacon)
+            XCTFail("An ACK alone must not confirm the new PTT Release mode")
+        } catch BeaconSaveError.unconfirmed(let fields) {
+            XCTAssertEqual(fields, ["PTT Release"])
+        }
+        let gps = try await radio.setBeaconSettings(beacon)
+        XCTAssertEqual(gps.pttReleaseMode, .gps)
+    }
+
     func testStartupTextRoundTripsFromMissingRecordThroughTheCommandConnection() async throws {
         let (manager, _, id) = makeFixture()
         defer { manager.disconnect() }
