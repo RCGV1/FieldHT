@@ -23,6 +23,26 @@ public enum PacketFormat: String, Codable, CaseIterable {
     }
 }
 
+public enum PTTReleaseMode: String, CaseIterable {
+    case none = "None"
+    case idAndGPS = "ID + GPS"
+    case id = "ID"
+    case gps = "GPS"
+    case aprs = "APRS"
+    case rogerBeep = "Roger Beep"
+
+    fileprivate var bits: UInt16 {
+        switch self {
+        case .none: 0x0000
+        case .idAndGPS: 0xE000
+        case .id: 0x6000
+        case .gps: 0x8000
+        case .aprs: 0xE002
+        case .rogerBeep: 0x0100
+        }
+    }
+}
+
 /// Beacon settings
 public struct BeaconSettings: Codable, Equatable {
     // Retained from the radio so writes preserve bits FieldHT does not model yet.
@@ -32,6 +52,7 @@ public struct BeaconSettings: Codable, Equatable {
     public var pttReleaseSendLocation: Bool
     public var pttReleaseSendIDInfo: Bool
     public var pttReleaseSendBSSUserID: Bool
+    private var rogerBeepOnPTTRelease: Bool?
     public var shouldShareLocation: Bool
     public var sendPwrVoltage: Bool
     public var packetFormat: PacketFormat
@@ -95,6 +116,40 @@ public struct BeaconSettings: Codable, Equatable {
         self.aprsSymbol = aprsSymbol
         self.aprsCallsign = aprsCallsign
     }
+    public var pttReleaseMode: PTTReleaseMode? {
+        PTTReleaseMode.allCases.first { $0.bits == pttReleaseBits }
+    }
+
+    public mutating func setPTTReleaseMode(_ mode: PTTReleaseMode) {
+        applyPTTReleaseBits(mode.bits)
+    }
+
+    var pttReleaseRogerBeep: Bool {
+        rogerBeepOnPTTRelease ?? (Self.pttReleaseBits(in: rawProtocolPayload) & 0x0100 != 0)
+    }
+
+    private var pttReleaseBits: UInt16 {
+        (pttReleaseSendLocation ? 0x8000 : 0) |
+        (pttReleaseSendIDInfo ? 0x4000 : 0) |
+        (pttReleaseSendBSSUserID ? 0x2000 : 0) |
+        (pttReleaseRogerBeep ? 0x0100 : 0) |
+        (sendIDByAPRS ? 0x0002 : 0)
+    }
+
+    private static func pttReleaseBits(in payload: Data?) -> UInt16 {
+        guard let payload, payload.count >= 3 else { return 0 }
+        let body = payload.dropFirst()
+        return UInt16(body[body.startIndex] & 0xE1) << 8 | UInt16(body[body.startIndex + 1] & 0x02)
+    }
+
+    private mutating func applyPTTReleaseBits(_ bits: UInt16) {
+        pttReleaseSendLocation = bits & 0x8000 != 0
+        pttReleaseSendIDInfo = bits & 0x4000 != 0
+        pttReleaseSendBSSUserID = bits & 0x2000 != 0
+        rogerBeepOnPTTRelease = bits & 0x0100 != 0
+        sendIDByAPRS = bits & 0x0002 != 0
+    }
+
     public static func empty() -> BeaconSettings {
         return BeaconSettings(
             maxFwdTimes: 0,
@@ -180,6 +235,12 @@ extension BeaconSettings {
     /// Use the latest frame's size and opaque bits when serializing a draft.
     public func preservingWireFormat(of current: BeaconSettings) -> BeaconSettings {
         var updated = self
+        if rawProtocolPayload != nil, pttReleaseBits == Self.pttReleaseBits(in: rawProtocolPayload) {
+            // An unrelated edit must not restore an older PTT mode from the draft.
+            updated.applyPTTReleaseBits(current.pttReleaseBits)
+        } else {
+            updated.applyPTTReleaseBits(pttReleaseBits)
+        }
         updated.rawProtocolPayload = current.rawProtocolPayload
         return updated
     }
@@ -193,15 +254,12 @@ extension BeaconSettings {
             ("Beacon Message", beaconMessage == actual.beaconMessage),
             ("Beacon Interval", locationShareInterval == actual.locationShareInterval),
             ("Share Location", shouldShareLocation == actual.shouldShareLocation),
-            ("Location on PTT Release", pttReleaseSendLocation == actual.pttReleaseSendLocation),
-            ("ID on PTT Release", pttReleaseSendIDInfo == actual.pttReleaseSendIDInfo),
-            ("BSS ID on PTT Release", pttReleaseSendBSSUserID == actual.pttReleaseSendBSSUserID),
+            ("PTT Release", pttReleaseBits == actual.pttReleaseBits),
             ("Include Battery Voltage", sendPwrVoltage == actual.sendPwrVoltage),
             ("Allow Position Check", allowPositionCheck == actual.allowPositionCheck),
             ("Smart Beacon", smartBeaconEnabled == actual.smartBeaconEnabled),
             ("Smart Beacon Maximum", smartBeaconMaximumInterval == nil || smartBeaconMaximumInterval == actual.smartBeaconMaximumInterval),
             ("Mic-E", micEEnabled == actual.micEEnabled),
-            ("Send ID by APRS", sendIDByAPRS == actual.sendIDByAPRS),
             ("Time to Live", timeToLive == actual.timeToLive),
             ("Maximum Forwards", maxFwdTimes == actual.maxFwdTimes)
         ]

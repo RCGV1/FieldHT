@@ -32,13 +32,10 @@ struct BeaconSettingsView: View {
     @State private var supportsAPRSPath = false
     
     @State private var shouldShareLocation: Bool = false
-    @State private var pttReleaseSendLocation: Bool = false
-    @State private var pttReleaseSendIDInfo: Bool = false
-    @State private var pttReleaseSendBSSUserID: Bool = false
+    @State private var pttReleaseMode: PTTReleaseMode?
     @State private var sendPwrVoltage: Bool = false
     @State private var allowPositionCheck: Bool = false
     @State private var micEEnabled: Bool = false
-    @State private var sendIDByAPRS: Bool = false
     
     @State private var locationShareInterval: Int = BeaconTimingPolicy.defaultInterval
     @State private var timeToLive: Int = 0
@@ -53,10 +50,6 @@ struct BeaconSettingsView: View {
 
     private var supportsMicE: Bool {
         firmwareVersion >= 135
-    }
-
-    private var supportsSendIDByAPRS: Bool {
-        firmwareVersion >= 138
     }
 
     private var supportsExtendedSmartBeaconing: Bool {
@@ -150,9 +143,6 @@ struct BeaconSettingsView: View {
                     if supportsMicE {
                         Toggle("Enable Mic-E", isOn: $micEEnabled)
                     }
-                    if supportsSendIDByAPRS {
-                        Toggle("Send ID by APRS", isOn: $sendIDByAPRS)
-                    }
                 }
                 }
 
@@ -226,10 +216,13 @@ struct BeaconSettingsView: View {
                     }
                 }
                 
-                Section(header: Text("PTT Release")) {
-                    Toggle("Send Location on PTT Release", isOn: $pttReleaseSendLocation)
-                    Toggle("Send ID Info on PTT Release", isOn: $pttReleaseSendIDInfo)
-                    Toggle("Send BSS ID on PTT Release", isOn: $pttReleaseSendBSSUserID)
+                Section {
+                    Picker("PTT Release", selection: $pttReleaseMode) {
+                        if settings?.pttReleaseMode == nil { Text("Custom").tag(nil as PTTReleaseMode?) }
+                        ForEach(PTTReleaseMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(Optional(mode))
+                        }
+                    }
                 }
                 
                 Section(header: Text("Digipeater"), footer: Text("Set both Time to Live and Maximum Forwards above zero before relying on packet forwarding.")) {
@@ -314,13 +307,10 @@ struct BeaconSettingsView: View {
                 self.aprsSymbol = currentSettings.aprsSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.beaconMessage = currentSettings.beaconMessage
                 self.shouldShareLocation = currentSettings.shouldShareLocation
-                self.pttReleaseSendLocation = currentSettings.pttReleaseSendLocation
-                self.pttReleaseSendIDInfo = currentSettings.pttReleaseSendIDInfo
-                self.pttReleaseSendBSSUserID = currentSettings.pttReleaseSendBSSUserID
+                self.pttReleaseMode = currentSettings.pttReleaseMode
                 self.sendPwrVoltage = currentSettings.sendPwrVoltage
                 self.allowPositionCheck = currentSettings.allowPositionCheck
                 self.micEEnabled = currentSettings.micEEnabled
-                self.sendIDByAPRS = currentSettings.sendIDByAPRS
                 self.locationShareInterval = BeaconTimingPolicy.normalizedBaseInterval(
                     currentSettings.locationShareInterval,
                     isBeaconingEnabled: currentSettings.shouldShareLocation || currentSettings.smartBeaconEnabled
@@ -376,13 +366,10 @@ struct BeaconSettingsView: View {
         
         let beaconingEnabled = shouldShareLocation || smartBeaconEnabled
         updatedSettings.shouldShareLocation = beaconingEnabled
-        updatedSettings.pttReleaseSendLocation = pttReleaseSendLocation
-        updatedSettings.pttReleaseSendIDInfo = pttReleaseSendIDInfo
-        updatedSettings.pttReleaseSendBSSUserID = pttReleaseSendBSSUserID
+        if let pttReleaseMode { updatedSettings.setPTTReleaseMode(pttReleaseMode) }
         updatedSettings.sendPwrVoltage = sendPwrVoltage
         updatedSettings.allowPositionCheck = allowPositionCheck
         updatedSettings.micEEnabled = micEEnabled
-        updatedSettings.sendIDByAPRS = sendIDByAPRS
         
         updatedSettings.locationShareInterval = BeaconTimingPolicy.normalizedBaseInterval(
             locationShareInterval,
@@ -401,6 +388,7 @@ struct BeaconSettingsView: View {
                 let confirmed = try await radio.setBeaconSettings(updatedSettings)
                 settings = confirmed
                 packetFormat = confirmed.packetFormat
+                pttReleaseMode = confirmed.pttReleaseMode
                 aprsCallsign = confirmed.aprsCallsign
                 aprsSSID = String(confirmed.aprsSSID)
                 aprsSymbol = confirmed.aprsSymbol

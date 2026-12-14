@@ -38,4 +38,38 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(RadioPresentation.timeZoneChoices(current: 63).last?.value, 63)
         XCTAssertEqual(RadioPresentation.screenTimeoutChoices(current: 0).last?.value, 0)
     }
+
+    func testPTTReleaseTransitionsKeepNeighborBitsAndDoNotRestoreStaleModes() throws {
+        let modes: [(PTTReleaseMode, UInt8, UInt8)] = [
+            (.none, 0, 0), (.idAndGPS, 0xE0, 0), (.id, 0x60, 0),
+            (.gps, 0x80, 0), (.aprs, 0xE0, 2), (.rogerBeep, 1, 0)
+        ]
+        var body = ProtocolEncoder.encodeBeaconSettings(.empty())
+        body[2] = 0xD5
+        for (original, first, second) in modes {
+            body[1] = 0x1E | first
+            body[2] = (body[2] & 0xFD) | second
+            let decoded = try ProtocolDecoder.decodeBeaconSettings(body)
+            XCTAssertEqual(decoded.pttReleaseMode, original)
+            for (mode, newFirst, newSecond) in modes {
+                var draft = decoded
+                draft.setPTTReleaseMode(mode)
+                let data = ProtocolEncoder.encodeBeaconSettings(draft.preservingWireFormat(of: decoded))
+                var expected = body
+                expected[1] = 0x1E | newFirst
+                expected[2] = 0xD5 | newSecond
+                XCTAssertEqual(data, expected)
+                XCTAssertEqual(try ProtocolDecoder.decodeBeaconSettings(data).pttReleaseMode, mode)
+            }
+        }
+        let latest = try ProtocolDecoder.decodeBeaconSettings(body)
+        body[1] = 0x81
+        var custom = try ProtocolDecoder.decodeBeaconSettings(body)
+        XCTAssertNil(custom.pttReleaseMode)
+        custom.beaconMessage = "Unrelated"
+        XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(custom)[1], 0x81)
+        let merged = custom.preservingWireFormat(of: latest)
+        XCTAssertEqual(merged.pttReleaseMode, .rogerBeep)
+        XCTAssertEqual(merged.beaconMessage, "Unrelated")
+    }
 }

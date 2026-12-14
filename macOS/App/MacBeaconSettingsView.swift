@@ -35,7 +35,18 @@ struct MacBeaconSettingsView: View {
                         TextField("Interval (seconds)", text: $interval)
                         Toggle("Share Location", isOn: beacon.shouldShareLocation)
                         Toggle("Include Battery Voltage", isOn: beacon.sendPwrVoltage)
-                        Toggle("Send Location on PTT Release", isOn: beacon.pttReleaseSendLocation)
+                        Picker("PTT Release", selection: Binding(
+                            get: { beacon.wrappedValue.pttReleaseMode },
+                            set: { mode in
+                                guard let mode else { return }
+                                beacon.wrappedValue.setPTTReleaseMode(mode)
+                            }
+                        )) {
+                            if beacon.wrappedValue.pttReleaseMode == nil { Text("Custom").tag(nil as PTTReleaseMode?) }
+                            ForEach(PTTReleaseMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(Optional(mode))
+                            }
+                        }
                     }
                 }
                 .formStyle(.grouped)

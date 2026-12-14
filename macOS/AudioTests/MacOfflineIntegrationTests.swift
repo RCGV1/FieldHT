@@ -74,6 +74,29 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(saved.color, 0)
     }
 
+    func testPTTReleasePickerEditsVerifyOnReadback() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        var draft = try await session.readBeaconSettings()
+        draft.setPTTReleaseMode(.rogerBeep)
+        let beep = try await session.saveBeaconSettings(draft)
+        XCTAssertEqual(beep.pttReleaseMode, .rogerBeep)
+        draft = beep
+        draft.setPTTReleaseMode(.gps)
+        peer.ignoreNextBeaconWrite = true
+        do {
+            _ = try await session.saveBeaconSettings(draft)
+            XCTFail("Roger Beep must be cleared on readback")
+        } catch BeaconSaveError.unconfirmed(let fields) {
+            XCTAssertEqual(fields, ["PTT Release"])
+        }
+        let gps = try await session.saveBeaconSettings(draft)
+        XCTAssertEqual(gps.pttReleaseMode, .gps)
+    }
+
     func testAPRSIdentityRequiresActualReadbackAndSurvivesReconnect() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])

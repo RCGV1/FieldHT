@@ -378,7 +378,7 @@ public struct ProtocolEncoder {
         stream.writeBool(settings.sendPwrVoltage)
         stream.writeInt(settings.packetFormat.toProtocolValue(), bitCount: 1)
         stream.writeBool(settings.allowPositionCheck)
-        stream.writeInt(0, bitCount: 1) // pad
+        stream.writeBool(settings.pttReleaseRogerBeep)
         stream.writeInt(settings.aprsSSID, bitCount: 4)
         stream.writeBool(settings.smartBeaconEnabled)
         stream.writeBool(settings.micEEnabled)
@@ -453,7 +453,7 @@ public struct ProtocolEncoder {
 
         var mergedStream = BitStream(data: rawPayload)
         let baseEnd = rawPayload.count >= 50 ? 400 : 368
-        let baseKnownRanges = [0..<15, 16..<23, 24..<baseEnd]
+        let baseKnownRanges = [0..<23, 24..<baseEnd]
         for range in baseKnownRanges {
             guard range.upperBound <= canonicalBits.count,
                   mergedStream.replaceBits(Array(canonicalBits[range]), at: range.lowerBound) else {

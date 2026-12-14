@@ -534,7 +534,7 @@ public struct ProtocolDecoder {
         let packetFormatRaw = try stream.readInt(1)
         let packetFormat = PacketFormat.fromProtocolValue(packetFormatRaw)
         let allowPositionCheck = try stream.readBool()
-        _ = try stream.readInt(1) // pad
+        _ = try stream.readBool() // Roger Beep is retained in the raw BSS body.
         let aprsSSID = try stream.readInt(4)
         let smartBeaconEnabled = try stream.readBool()
         let micEEnabled = try stream.readBool()
