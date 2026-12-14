@@ -51,16 +51,14 @@ struct MacSettingsView: View {
                 }
                 Section("Display") {
                     Picker("Radio Screen Timeout", selection: integer(\.screenTimeout)) {
-                        ForEach(RadioPresentation.screenTimeoutOptions) { Text($0.label).tag($0.value) }
-                        if let value = session.settings?.screenTimeout,
-                           !RadioPresentation.screenTimeoutOptions.contains(where: { $0.value == value }) {
-                            Text("Current setting (\(value))").tag(value)
+                        ForEach(RadioPresentation.screenTimeoutChoices(current: session.settings?.screenTimeout ?? 0)) {
+                            Text($0.label).tag($0.value)
                         }
                     }
                     Toggle("Imperial Units", isOn: boolean(\.imperialUnit))
                     Picker("Radio Time Zone", selection: integer(\.timeOffset)) {
-                        ForEach(-12...14, id: \.self) { offset in
-                            Text(offset == 0 ? "UTC" : "UTC\(offset > 0 ? "+" : "")\(offset)").tag(offset & 0x3f)
+                        ForEach(RadioPresentation.timeZoneChoices(current: session.settings?.timeOffset ?? 0)) {
+                            Text($0.label).tag($0.value)
                         }
                     }
                 }

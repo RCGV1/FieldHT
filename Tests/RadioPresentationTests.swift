@@ -38,8 +38,8 @@ enum RadioPresentationTests {
         )
         expectEqual(
             RadioPresentation.screenTimeoutOptions.map(\.value),
-            Array(0...17),
-            "screen timeout options preserve the radio's contiguous encoded values"
+            [31, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 20, 21, 22, 24, 26, 28],
+            "screen timeout options preserve the radio's encoded values"
         )
         expectEqual(
             RadioPresentation.txHoldOptions.map(\.label),

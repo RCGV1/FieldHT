@@ -7,6 +7,26 @@ import FieldHTMacCore
 
 @MainActor
 final class MacOfflineIntegrationTests: XCTestCase {
+    func testV147DisplayChoicesWriteAndReadBackWithoutChangingKISSFlags() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        await session.updateSettings {
+            $0.kissEnabled = true
+            $0.kissUploadTxMessage = true
+        }
+        let never = try XCTUnwrap(RadioPresentation.screenTimeoutOptions.first { $0.label == "Never" })
+        let halfHourWest = try XCTUnwrap(RadioPresentation.timeZoneOptions.first { $0.label == "UTC−0:30" })
+        await session.updateSettings { $0.screenTimeout = never.value }
+        await session.updateSettings { $0.timeOffset = halfHourWest.value }
+
+        XCTAssertEqual(session.settings?.screenTimeout, 31)
+        XCTAssertEqual(session.settings?.timeOffset, 23)
+        XCTAssertEqual(session.settings?.kissEnabled, true)
+        XCTAssertEqual(session.settings?.kissUploadTxMessage, true)
+    }
+
     func testStartupTextPreservesColorAndVerifiesReadback() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])

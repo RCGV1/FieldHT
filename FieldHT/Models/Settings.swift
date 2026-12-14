@@ -4,7 +4,7 @@ import Foundation
 public struct Settings: Codable, Equatable {
     public static let maxScreenTimeout = 31
     public static let alwaysOnScreenTimeout = 31
-    public static let selectableScreenTimeouts = [5, 10, 15, 20, 25, alwaysOnScreenTimeout]
+    public static let selectableScreenTimeouts = RadioPresentation.screenTimeoutOptions.map(\.value)
 
     public var channelA: Int
     public var channelB: Int

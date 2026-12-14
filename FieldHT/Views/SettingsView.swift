@@ -350,17 +350,17 @@ private struct DisplaySettingsView: View {
     var body: some View {
         Form {
             Section("Radio Display") {
-                Picker("Radio Screen Timeout", selection: Binding(get: { viewModel.settings?.screenTimeout ?? 0 }, set: viewModel.updateScreenTimeout)) {
-                    ForEach(RadioPresentation.screenTimeoutOptions) { option in
+                Picker("Radio Screen Timeout", selection: Binding(get: { viewModel.settings?.screenTimeout ?? Settings.alwaysOnScreenTimeout }, set: viewModel.updateScreenTimeout)) {
+                    ForEach(RadioPresentation.screenTimeoutChoices(current: viewModel.settings?.screenTimeout ?? Settings.alwaysOnScreenTimeout)) { option in
                         Text(option.label).tag(option.value)
                     }
                 }
 
                 Toggle("Imperial Units", isOn: Binding(get: { viewModel.settings?.imperialUnit ?? false }, set: viewModel.updateImperialUnit))
 
-                Picker("Radio Time Zone", selection: Binding(get: { signedTimeOffset }, set: { viewModel.updateTimeOffset($0 & 0x3F) })) {
-                    ForEach(-12...14, id: \.self) { offset in
-                        Text(timeZoneLabel(offset)).tag(offset)
+                Picker("Radio Time Zone", selection: Binding(get: { viewModel.settings?.timeOffset ?? 24 }, set: viewModel.updateTimeOffset)) {
+                    ForEach(RadioPresentation.timeZoneChoices(current: viewModel.settings?.timeOffset ?? 24)) { option in
+                        Text(option.label).tag(option.value)
                     }
                 }
             }
@@ -377,14 +377,6 @@ private struct DisplaySettingsView: View {
         .navigationTitle("Display")
     }
 
-    private var signedTimeOffset: Int {
-        let raw = viewModel.settings?.timeOffset ?? 0
-        return raw >= 32 ? raw - 64 : raw
-    }
-
-    private func timeZoneLabel(_ offset: Int) -> String {
-        offset == 0 ? "UTC" : "UTC\(offset > 0 ? "+" : "")\(offset)"
-    }
 }
 
 private struct AdvancedSettingsView: View {
