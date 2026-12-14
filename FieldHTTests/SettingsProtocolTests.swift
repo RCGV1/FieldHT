@@ -123,8 +123,22 @@ final class SettingsProtocolTests: XCTestCase {
             XCTAssertEqual(updated.suffix(max(0, count - 50)), raw.suffix(max(0, count - 50)))
         }
 
-        var draft = try ProtocolDecoder.decodeBeaconSettings(body)
+        let short = try ProtocolDecoder.decodeBeaconSettings(Data(body.prefix(50)))
+        let long = try ProtocolDecoder.decodeBeaconSettings(body)
+        var shortDraft = short
+        shortDraft.beaconMessage = "Edited"
+        let upgraded = ProtocolEncoder.encodeBeaconSettings(shortDraft.preservingWireFormat(of: long))
+        XCTAssertEqual(upgraded.count, 52)
+        XCTAssertEqual(upgraded.suffix(2), body.suffix(2))
+        XCTAssertEqual(try ProtocolDecoder.decodeBeaconSettings(upgraded).beaconMessage, "Edited")
+
+        var draft = long
         draft.beaconMessage = "Edited"
+        let downgraded = draft.preservingWireFormat(of: short)
+        XCTAssertNil(downgraded.micEType)
+        XCTAssertNil(downgraded.smartBeaconMaximumInterval)
+        XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(downgraded).count, 50)
+
         body[50] = 0x77
         let latest = try ProtocolDecoder.decodeBeaconSettings(body)
         let merged = draft.preservingWireFormat(of: latest)
