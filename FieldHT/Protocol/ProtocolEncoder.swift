@@ -430,9 +430,9 @@ public struct ProtocolEncoder {
         let bssUserIDUpper = (settings.bssUserID >> 32) & 0xFFFFFFFF
         stream.writeInt(bssUserIDUpper, bitCount: 32)
 
-        if let smartBeaconMinimumInterval = settings.smartBeaconMinimumInterval,
+        if let micEType = settings.micEType,
            let smartBeaconMaximumInterval = settings.smartBeaconMaximumInterval {
-            stream.writeInt(smartBeaconMinimumInterval, bitCount: 4)
+            stream.writeInt(micEType, bitCount: 4)
             stream.writeInt(smartBeaconMaximumInterval, bitCount: 5)
             stream.writeInt(0, bitCount: 7) // reserved
         }

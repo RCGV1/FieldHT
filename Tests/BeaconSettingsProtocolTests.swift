@@ -38,7 +38,7 @@ enum BeaconSettingsProtocolTests {
             smartBeaconEnabled: true,
             micEEnabled: true,
             sendIDByAPRS: true,
-            smartBeaconMinimumInterval: 5,
+            micEType: 5,
             smartBeaconMaximumInterval: 30
         )
 
@@ -50,7 +50,7 @@ enum BeaconSettingsProtocolTests {
             expectEqual(decoded.smartBeaconEnabled, true, "smart beacon enable round trips")
             expectEqual(decoded.micEEnabled, true, "Mic-E enable round trips")
             expectEqual(decoded.sendIDByAPRS, true, "send ID by APRS round trips")
-            expectEqual(decoded.smartBeaconMinimumInterval, 5, "smart beacon minimum interval round trips")
+            expectEqual(decoded.micEType, 5, "Mic-E Type round trips")
             expectEqual(decoded.smartBeaconMaximumInterval, 30, "smart beacon maximum interval round trips")
         } catch {
             failures += 1
@@ -58,14 +58,14 @@ enum BeaconSettingsProtocolTests {
         }
 
         var payloadWithReservedBits = extendedData
-        payloadWithReservedBits[1] |= 0x01 // protocol bit 15
+        payloadWithReservedBits[1] |= 0x01 // Roger Beep, protocol bit 15
         payloadWithReservedBits[2] |= 0x01 // protocol bit 23
         payloadWithReservedBits[51] |= 0x40 // extended reserved bit 409
         do {
             var decoded = try ProtocolDecoder.decodeBeaconSettings(payloadWithReservedBits)
             decoded.beaconMessage = "Updated"
             let rewritten = ProtocolEncoder.encodeBeaconSettings(decoded)
-            expectEqual(rewritten[1] & 0x01, 0x01, "base reserved bits survive a beacon settings update")
+            expectEqual(rewritten[1] & 0x01, 0x01, "Roger Beep survives a beacon settings update")
             expectEqual(rewritten[2] & 0x01, 0x01, "packet-format reserved bits survive a beacon settings update")
             expectEqual(rewritten[51] & 0x40, 0x40, "extended reserved bits survive a beacon settings update")
         } catch {
@@ -91,7 +91,7 @@ enum BeaconSettingsProtocolTests {
             aprsSymbol: "",
             aprsCallsign: "",
             smartBeaconEnabled: false,
-            smartBeaconMinimumInterval: nil,
+            micEType: nil,
             smartBeaconMaximumInterval: nil
         )
         expectEqual(ProtocolEncoder.encodeBeaconSettings(legacy).count, 50, "legacy beacon settings retain their existing payload size")
@@ -105,7 +105,7 @@ enum BeaconSettingsProtocolTests {
             decoded.aprsSymbol = "A#"
             let rewritten = ProtocolEncoder.encodeBeaconSettings(decoded)
             expectEqual(rewritten.count, 46, "saving identity retains the original 46-byte layout")
-            expectEqual(rewritten[1] & 1, 1, "legacy base reserved bit survives")
+            expectEqual(rewritten[1] & 1, 1, "legacy Roger Beep bit survives")
             expectEqual(rewritten[2] & 1, 1, "legacy packet reserved bit survives")
             let confirmed = try ProtocolDecoder.decodeBeaconSettings(rewritten)
             expectEqual(confirmed.aprsCallsign, "N0CALL", "legacy callsign round trips")

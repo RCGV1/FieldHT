@@ -61,7 +61,12 @@ public struct BeaconSettings: Codable, Equatable {
     public var smartBeaconEnabled: Bool
     public var micEEnabled: Bool
     public var sendIDByAPRS: Bool
-    public var smartBeaconMinimumInterval: Int?
+    // Keep the historical Codable key for existing saved settings.
+    private var smartBeaconMinimumInterval: Int?
+    public var micEType: Int? {
+        get { smartBeaconMinimumInterval }
+        set { smartBeaconMinimumInterval = newValue }
+    }
     public var smartBeaconMaximumInterval: Int?
     public var locationShareInterval: Int
     public var bssUserID: Int
@@ -90,7 +95,7 @@ public struct BeaconSettings: Codable, Equatable {
         smartBeaconEnabled: Bool = false,
         micEEnabled: Bool = false,
         sendIDByAPRS: Bool = false,
-        smartBeaconMinimumInterval: Int? = nil,
+        micEType: Int? = nil,
         smartBeaconMaximumInterval: Int? = nil
     ) {
         self.rawProtocolPayload = nil
@@ -107,7 +112,7 @@ public struct BeaconSettings: Codable, Equatable {
         self.smartBeaconEnabled = smartBeaconEnabled
         self.micEEnabled = micEEnabled
         self.sendIDByAPRS = sendIDByAPRS
-        self.smartBeaconMinimumInterval = smartBeaconMinimumInterval
+        self.smartBeaconMinimumInterval = micEType
         self.smartBeaconMaximumInterval = smartBeaconMaximumInterval
         self.locationShareInterval = locationShareInterval
         self.bssUserID = bssUserID
@@ -171,7 +176,7 @@ public struct BeaconSettings: Codable, Equatable {
             smartBeaconEnabled: false,
             micEEnabled: false,
             sendIDByAPRS: false,
-            smartBeaconMinimumInterval: nil,
+            micEType: nil,
             smartBeaconMaximumInterval: nil
         )
     }
@@ -241,6 +246,22 @@ extension BeaconSettings {
         } else {
             updated.applyPTTReleaseBits(pttReleaseBits)
         }
+        if let original = rawProtocolPayload, original.count >= 52 {
+            let high = original[original.startIndex + 50]
+            let low = original[original.startIndex + 51]
+            if micEType == Int(high >> 4) { updated.micEType = current.micEType }
+            if smartBeaconMaximumInterval == Int((high & 0x0F) << 1 | low >> 7) {
+                updated.smartBeaconMaximumInterval = current.smartBeaconMaximumInterval
+            }
+        }
+        if current.micEType == nil {
+            updated.micEType = nil
+            updated.smartBeaconMaximumInterval = nil
+        } else {
+            // A draft opened on a shorter layout has no values for these fields.
+            updated.micEType = updated.micEType ?? current.micEType
+            updated.smartBeaconMaximumInterval = updated.smartBeaconMaximumInterval ?? current.smartBeaconMaximumInterval
+        }
         updated.rawProtocolPayload = current.rawProtocolPayload
         return updated
     }
@@ -260,6 +281,7 @@ extension BeaconSettings {
             ("Smart Beacon", smartBeaconEnabled == actual.smartBeaconEnabled),
             ("Smart Beacon Maximum", smartBeaconMaximumInterval == nil || smartBeaconMaximumInterval == actual.smartBeaconMaximumInterval),
             ("Mic-E", micEEnabled == actual.micEEnabled),
+            ("Mic-E Type", micEType == nil || micEType == actual.micEType),
             ("Time to Live", timeToLive == actual.timeToLive),
             ("Maximum Forwards", maxFwdTimes == actual.maxFwdTimes)
         ]

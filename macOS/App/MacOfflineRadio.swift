@@ -35,14 +35,16 @@ final class MacOfflineRadio: MacSessionTransport {
     var groupChangeBeforeNextChannelReply: (region: Int, selectedSlot: Int)?
     private(set) var connectionAttempts: [ContinuousClock.Instant] = []
 
-    init(supportsAudio: Bool = false, startupRecord: Data = Data([0x12, 0x34, 0x56, 0x78]) + Data("K06CNT".utf8)) {
+    init(supportsAudio: Bool = false,
+         startupRecord: Data = Data([0x12, 0x34, 0x56, 0x78]) + Data("K06CNT".utf8),
+         beaconBodyLength: Int = 50) {
         self.supportsAudio = supportsAudio
         self.startupRecord = startupRecord
         var initial = BeaconSettings.empty()
         initial.aprsSymbol = "/>"
-        initial.smartBeaconMinimumInterval = 0
+        initial.micEType = 0
         initial.smartBeaconMaximumInterval = 15
-        beacon = initial
+        beacon = try! ProtocolDecoder.decodeBeaconSettings(Data(ProtocolEncoder.encodeBeaconSettings(initial).prefix(beaconBodyLength)))
         var initialChannel = Self.emptyChannel(0)
         initialChannel.name = "Local Test"
         initialChannel.rxFreq = 146.52
@@ -190,7 +192,7 @@ final class MacOfflineRadio: MacSessionTransport {
             pendingBeaconReadback = false
             return Data([0]) + ProtocolEncoder.encodeBeaconSettings(beacon)
         case .writeBSSSettings:
-            guard body.count == 52 else { return Data([4]) }
+            guard body.count == ProtocolEncoder.encodeBeaconSettings(beacon).count else { return Data([4]) }
             if ignoreNextBeaconWrite { ignoreNextBeaconWrite = false }
             else {
                 beacon = try ProtocolDecoder.decodeBeaconSettings(body)

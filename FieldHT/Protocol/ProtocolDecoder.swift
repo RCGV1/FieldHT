@@ -562,10 +562,10 @@ public struct ProtocolDecoder {
             bssUserIDUpper = try stream.readInt(32)
         }
 
-        var smartBeaconMinimumInterval: Int?
+        var micEType: Int?
         var smartBeaconMaximumInterval: Int?
         if stream.remaining >= 16 {
-            smartBeaconMinimumInterval = try stream.readInt(4)
+            micEType = try stream.readInt(4)
             smartBeaconMaximumInterval = try stream.readInt(5)
             _ = try stream.readInt(7) // reserved
         }
@@ -592,7 +592,7 @@ public struct ProtocolDecoder {
             smartBeaconEnabled: smartBeaconEnabled,
             micEEnabled: micEEnabled,
             sendIDByAPRS: sendIDByAPRS,
-            smartBeaconMinimumInterval: smartBeaconMinimumInterval,
+            micEType: micEType,
             smartBeaconMaximumInterval: smartBeaconMaximumInterval
         )
         settings.rawProtocolPayload = data

@@ -97,6 +97,21 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(gps.pttReleaseMode, .gps)
     }
 
+    func testBeaconSaveUsesTheConnectedRadiosPayloadLength() async throws {
+        for count in [46, 50, 52] {
+            let peer = MacOfflineRadio(beaconBodyLength: count)
+            let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+            try await connect(session)
+            defer { session.disconnect() }
+            var draft = try await session.readBeaconSettings()
+            draft.beaconMessage = "Revised"
+            let confirmed = try await session.saveBeaconSettings(draft)
+            XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(confirmed).count, count)
+            XCTAssertEqual(confirmed.micEType, count == 52 ? 0 : nil)
+            XCTAssertEqual(confirmed.beaconMessage, "Revised")
+        }
+    }
+
     func testAPRSIdentityRequiresActualReadbackAndSurvivesReconnect() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])

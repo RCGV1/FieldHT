@@ -100,4 +100,36 @@ final class SettingsProtocolTests: XCTestCase {
             }
         }
     }
+
+    func testBeaconLayoutAndLegacyMicETypeSurviveUnrelatedEdits() throws {
+        var initial = BeaconSettings.empty()
+        initial.micEType = 15
+        initial.smartBeaconMaximumInterval = 0
+        let json = try JSONEncoder().encode(initial)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        XCTAssertEqual(fields["smartBeaconMinimumInterval"] as? Int, 15)
+        XCTAssertEqual(try JSONDecoder().decode(BeaconSettings.self, from: json).micEType, 15)
+
+        var body = ProtocolEncoder.encodeBeaconSettings(initial)
+        body[51] = 0x5A
+        for count in [46, 50, 52] {
+            let raw = Data(body.prefix(count))
+            let previous = try ProtocolDecoder.decodeBeaconSettings(raw)
+            var draft = previous
+            draft.beaconMessage = "Edited"
+            let updated = ProtocolEncoder.encodeBeaconSettings(draft.preservingWireFormat(of: previous))
+            XCTAssertEqual(updated.count, count)
+            XCTAssertEqual(try ProtocolDecoder.decodeBeaconSettings(updated).micEType, count == 52 ? 15 : nil)
+            XCTAssertEqual(updated.suffix(max(0, count - 50)), raw.suffix(max(0, count - 50)))
+        }
+
+        var draft = try ProtocolDecoder.decodeBeaconSettings(body)
+        draft.beaconMessage = "Edited"
+        body[50] = 0x77
+        let latest = try ProtocolDecoder.decodeBeaconSettings(body)
+        let merged = draft.preservingWireFormat(of: latest)
+        XCTAssertEqual(merged.micEType, 7)
+        XCTAssertEqual(merged.smartBeaconMaximumInterval, 14)
+        XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(merged).suffix(2), body.suffix(2))
+    }
 }

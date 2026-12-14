@@ -209,7 +209,12 @@ struct BeaconSettingsView: View {
                             Picker("Maximum Interval", selection: $smartBeaconMaximumInterval) {
                                 ForEach(BeaconTimingPolicy.smartBeaconMaximumIntervals, id: \.self) { value in
                                     let unit = value == 1 ? "minute" : "minutes"
-                                    Text("\(value) \(unit)").tag(value)
+                                    let raw = value == 30 && smartBeaconMaximumInterval == 0 ? 0 : value
+                                    Text("\(value) \(unit)").tag(raw)
+                                }
+                                if smartBeaconMaximumInterval > 30 {
+                                    Text("Current setting (\(smartBeaconMaximumInterval))")
+                                        .tag(smartBeaconMaximumInterval)
                                 }
                             }
                         }
@@ -320,7 +325,7 @@ struct BeaconSettingsView: View {
                 self.smartBeaconEnabled = currentSettings.smartBeaconEnabled
                 if supportsExtendedSmartBeaconing,
                    let maximum = currentSettings.smartBeaconMaximumInterval {
-                    self.smartBeaconMaximumInterval = BeaconTimingPolicy.normalizedMaximumInterval(maximum)
+                    self.smartBeaconMaximumInterval = maximum
                     self.supportsSmartBeaconIntervals = true
                 } else {
                     self.supportsSmartBeaconIntervals = false
@@ -379,7 +384,7 @@ struct BeaconSettingsView: View {
         updatedSettings.maxFwdTimes = maxFwdTimes
         updatedSettings.smartBeaconEnabled = smartBeaconEnabled
         if supportsSmartBeaconIntervals {
-            updatedSettings.smartBeaconMaximumInterval = BeaconTimingPolicy.normalizedMaximumInterval(smartBeaconMaximumInterval)
+            updatedSettings.smartBeaconMaximumInterval = smartBeaconMaximumInterval
         }
         
         Task {
@@ -389,6 +394,8 @@ struct BeaconSettingsView: View {
                 settings = confirmed
                 packetFormat = confirmed.packetFormat
                 pttReleaseMode = confirmed.pttReleaseMode
+                if let maximum = confirmed.smartBeaconMaximumInterval { smartBeaconMaximumInterval = maximum }
+                supportsSmartBeaconIntervals = supportsExtendedSmartBeaconing && confirmed.smartBeaconMaximumInterval != nil
                 aprsCallsign = confirmed.aprsCallsign
                 aprsSSID = String(confirmed.aprsSSID)
                 aprsSymbol = confirmed.aprsSymbol
