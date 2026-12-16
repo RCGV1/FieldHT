@@ -3,7 +3,6 @@ import MapKit
 
 struct SatelliteTrackingView: View {
     @EnvironmentObject private var radioManager: RadioManager
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
     @StateObject private var vm = SatelliteTrackingViewModel()
 
@@ -11,6 +10,7 @@ struct SatelliteTrackingView: View {
     @State private var pendingRecenterSatId: Int?
     @State private var isMapExpanded = false
     @State private var showingSearch = false
+    @State private var showingSatelliteInfo = false
     @State private var showingFrequencyPlans = false
     @FocusState private var editingFrequency: String?
     @State private var showingRetuneOptions = false
@@ -167,7 +167,7 @@ struct SatelliteTrackingView: View {
         }
     }
 
-    var body: some View {
+    private var dashboard: some View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(spacing: 16) {
@@ -233,7 +233,11 @@ struct SatelliteTrackingView: View {
                     }
             }
         }
+        .task(id: hasLocation ? vm.selectedPassDeadline : nil) {
+            if hasLocation { await vm.refreshAfterSelectedPass() }
+        }
         .refreshable {
+            vm.refreshSelectedPassIfNeeded()
             vm.refreshAbove()
         }
         .onAppear {
@@ -242,6 +246,10 @@ struct SatelliteTrackingView: View {
         .onDisappear {
             vm.stop()
         }
+    }
+
+    var body: some View {
+        dashboard
         .onChange(of: vm.selectedPositions) {
             if let satId = vm.selectedSatelliteId,
                pendingRecenterSatId == satId,
@@ -289,43 +297,64 @@ struct SatelliteTrackingView: View {
         if let id = vm.selectedSatelliteId {
             let name = vm.selectedSatelliteName ?? "NORAD \(id)"
             SatellitePanel(title: name, accessory: {
-                favoriteToggle(id: id, name: name)
-            }) {
-                if let detail = vm.selectedSatelliteDetailText, !detail.isEmpty {
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 0) {
+                    Button {
+                        showingSatelliteInfo = true
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("About \(name)")
+                    .popover(isPresented: $showingSatelliteInfo) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(name).font(.headline)
+                            Text("NORAD \(String(id))")
+                                .font(.subheadline.monospacedDigit())
+                            if let detail = vm.selectedSatelliteDetailText, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.subheadline)
+                            }
+                        }
+                        .padding()
+                        .presentationCompactAdaptation(.popover)
+                    }
+                    favoriteToggle(id: id, name: name)
                 }
+            }) {
                 if let error = vm.errorMessage, !error.isEmpty {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.subheadline)
                 }
                 if hasLocation {
                     passSummary
+                    if vm.isTracking {
+                        observation
+                    }
                 } else {
                     locationPrompt
                 }
-                if vm.isTracking {
-                    observation
-                }
                 if vm.isTracking || hasLocation {
-                    Button {
-                        if vm.isTracking {
+                    if vm.isTracking {
+                        Button {
                             vm.stopTracking()
-                        } else {
+                        } label: {
+                            Label("Stop Tracking", systemImage: "stop.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    } else {
+                        Button {
                             pendingRecenterSatId = id
                             vm.startTrackingSelected()
+                        } label: {
+                            Label("Start Tracking", systemImage: "play.fill")
+                                .frame(maxWidth: .infinity)
                         }
-                    } label: {
-                        Label(
-                            vm.isTracking ? "Stop Tracking" : "Start Tracking",
-                            systemImage: vm.isTracking ? "stop.fill" : "play.fill"
-                        )
-                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .tint(vm.isTracking ? .red : .accentColor)
                 }
             }
         } else {
@@ -382,17 +411,30 @@ struct SatelliteTrackingView: View {
                 Text("Waiting for your location to calculate local passes…")
                     .foregroundStyle(.secondary)
             } else {
-                Image(systemName: "location.slash")
+                let canAsk = vm.locationAuthorization == .notDetermined
+                Image(systemName: canAsk ? "location" : "location.slash")
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Location needed for tracking")
+                    Text("Local Passes")
                         .font(.headline)
-                    Text("Allow location access to see pass times and antenna bearings.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        Button("Open Location Settings") { openURL(url) }
-                            .frame(minHeight: 44)
+                    if vm.locationAuthorization == .restricted {
+                        Text("Location access is restricted on this device. You can still browse satellites and frequencies.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Allow location access to see pass times and where to point your antenna.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button(canAsk ? "Use My Location" : "Open Settings") {
+                            if canAsk {
+                                vm.requestLocationAccess()
+                            } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .padding(.top, 6)
                     }
                 }
             }
@@ -411,11 +453,12 @@ struct SatelliteTrackingView: View {
             .font(.subheadline)
             .foregroundStyle(.secondary)
         } else if let message = vm.passStatusMessage, !message.isEmpty {
-            Label(message, systemImage: "info.circle")
+            Label(message, systemImage: "exclamationmark.circle")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
-        } else if !vm.isTracking {
-            Label("No pass time available", systemImage: "clock")
+            Button("Retry Prediction") { vm.refreshSelectedPassIfNeeded() }
+                .frame(minHeight: 44)
+        } else if !vm.isTracking || (vm.selectedElevation ?? 0) < 0 {
+            Label("No upcoming pass time available", systemImage: "clock")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -423,37 +466,51 @@ struct SatelliteTrackingView: View {
 
     @ViewBuilder
     private var observation: some View {
-        if let azimuth = vm.selectedAzimuth, let elevation = vm.selectedElevation {
-            Divider()
-            Label(elevation >= 0 ? "Above the horizon" : "Below the horizon",
-                  systemImage: elevation >= 0 ? "arrow.up.right" : "arrow.down.right")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(elevation >= 0 ? Color.accentColor : Color.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 240 : 128))],
-                      alignment: .leading, spacing: 12) {
-                metric(title: "Azimuth", value: String(format: "%.0f°", azimuth))
-                metric(title: "Elevation", value: String(format: "%.0f°", elevation))
-                if let range = vm.selectedRangeKm {
-                    metric(title: "Range", value: String(format: "%.0f km", range))
-                }
-                if !vm.isLoadingFrequencies, selectedPlan?.rxMHz != nil, let shift = vm.dopplerRxShiftHz {
-                    metric(title: "RX Doppler", value: String(format: "%+d Hz", shift))
+        if let azimuth = vm.selectedAzimuth, let elevation = vm.selectedElevation,
+           azimuth.isFinite, elevation.isFinite {
+            if !vm.selectedPasses.isEmpty { Divider() }
+            VStack(alignment: .leading, spacing: 8) {
+                Label(elevation >= 0 ? "Above the horizon" : "Below the horizon",
+                      systemImage: elevation >= 0 ? "arrow.up.right" : "arrow.down.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(elevation >= 0 ? Color.accentColor : Color.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 12) {
+                        metric(title: "Azimuth", value: bearing(azimuth))
+                        Spacer(minLength: 0)
+                        metric(title: "Elevation", value: String(format: "%.0f°", elevation))
+                        if let range = vm.selectedRangeKm {
+                            Spacer(minLength: 0)
+                            metric(title: "Range", value: String(format: "%.0f km", range))
+                        }
+                    }
+                    VStack(alignment: .leading) {
+                        LabeledContent("Azimuth", value: bearing(azimuth))
+                        LabeledContent("Elevation", value: String(format: "%.0f°", elevation))
+                        if let range = vm.selectedRangeKm {
+                            LabeledContent("Range", value: String(format: "%.0f km", range))
+                        }
+                    }
+                    .monospacedDigit()
                 }
             }
             if vm.trackingSource == .offlineStaleTLE {
-                Label("Orbit data may be out of date.", systemImage: "exclamationmark.triangle")
+                Label("Orbit data is out of date. Bearings and pass times may be inaccurate.",
+                      systemImage: "exclamationmark.triangle")
                     .font(.footnote)
-            } else {
-                Text("Using cached orbit data.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
-        } else if hasLocation {
+        } else if hasLocation && vm.errorMessage == nil {
             Label("Waiting for orbit data. Bearings and Doppler corrections are unavailable.",
                   systemImage: "clock")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func bearing(_ azimuth: Double) -> String {
+        let degrees = (Int(azimuth.truncatingRemainder(dividingBy: 360).rounded()) + 360) % 360
+        let directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        return "\(degrees)° \(directions[((degrees + 22) / 45) % 8])"
     }
 
     private func metric(title: String, value: String) -> some View {
@@ -462,9 +519,10 @@ struct SatelliteTrackingView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.title2.monospacedDigit().weight(.semibold))
+                .font(.headline.monospacedDigit())
                 .contentTransition(.numericText())
         }
+        .fixedSize()
         .accessibilityElement(children: .combine)
     }
 
@@ -516,7 +574,7 @@ struct SatelliteTrackingView: View {
                     customFrequencyField(title: "RX", value: $vm.nominalRxMHz)
                     customFrequencyField(title: "TX", value: $vm.nominalTxMHz)
                 } else if let plan = selectedPlan {
-                    Text(plan.title)
+                    Text(plan.displayTitle ?? plan.title)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
@@ -597,10 +655,13 @@ struct SatelliteTrackingView: View {
     }
 
     private func frequencyRow(isReceive: Bool, nominal: Double, live: Double?) -> some View {
-        let label = Label(isReceive ? "Downlink (RX)" : "Uplink (TX)",
-                          systemImage: isReceive ? "arrow.down.left" : "arrow.up.right")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(isReceive ? Color.accentColor : Color.primary)
+        let label = Label {
+            Text(isReceive ? "Downlink (RX)" : "Uplink (TX)")
+        } icon: {
+            Image(systemName: isReceive ? "arrow.down.left" : "arrow.up.right")
+                .foregroundStyle(.secondary)
+        }
+        .font(.subheadline.weight(.medium))
         let number = Text(String(format: "%.5f MHz", live ?? nominal))
             .font(.headline.monospacedDigit())
             .contentTransition(.numericText())
@@ -786,6 +847,7 @@ struct SatelliteTrackingView: View {
         if favorite && id == 25544 {
             Image(systemName: "star.fill")
                 .foregroundStyle(.orange)
+                .frame(width: 44, height: 44)
                 .accessibilityLabel("Always in Favorites")
         } else {
             Button {
@@ -810,14 +872,15 @@ struct SatelliteTrackingView: View {
         let nowUnix = Int(Date().timeIntervalSince1970)
 
         if let pass = sat.passes?.first(where: { $0.endUTC > nowUnix }) {
-            if pass.startUTC <= nowUnix && pass.endUTC >= nowUnix {
+            if pass.startUTC <= nowUnix {
                 return "In range now • max \(Int(pass.maxEl.rounded()))° • ends \(timeText(pass.endUTC))"
             }
 
             return "\(dateTimeText(pass.startUTC)) • max \(Int(pass.maxEl.rounded()))°"
         }
 
-        if let elevation = sat.elevationDeg {
+        if let elevation = sat.elevationDeg, elevation.isFinite {
+            if elevation < 0 { return "Below the horizon" }
             return String(format: "Visible now • elevation %.0f°", elevation)
         }
 
@@ -848,6 +911,7 @@ struct SatelliteTrackingView: View {
 }
 
 private struct SatellitePassTimeline: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let pass: SatelliteTrackingViewModel.Pass
 
     private var start: Date { Date(timeIntervalSince1970: TimeInterval(pass.startUTC)) }
@@ -855,26 +919,30 @@ private struct SatellitePassTimeline: View {
     private var end: Date { Date(timeIntervalSince1970: TimeInterval(pass.endUTC)) }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            if context.date < end {
-                let active = context.date >= start
+        // An explicit schedule that starts in the future can hand us the
+        // next event's date before it happens. Read the actual wall clock.
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let phase = pass.phase(at: .now)
+            let active = phase == .active
+            if phase != .ended {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Label(active ? "In range now" : "Next pass",
-                              systemImage: active ? "dot.radiowaves.left.and.right" : "clock")
-                            .font(.headline)
-                        Spacer()
-                        Text(start, format: .dateTime.weekday().month().day())
-                            .foregroundStyle(.secondary)
-                            .font(.subheadline)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label {
+                            if active {
+                                Text("Pass in progress")
+                            } else {
+                                Text("Next pass · \(start, format: .dateTime.weekday().month().day())")
+                            }
+                        } icon: {
+                            Image(systemName: active ? "dot.radiowaves.left.and.right" : "clock")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(active ? Color.accentColor : Color.secondary)
+
+                        Text(active ? "Ends in \(end, style: .timer)" : "Starts in \(start, style: .timer)")
+                            .font(.title2.monospacedDigit().weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(active ? "Ends in" : "Starts in")
-                        Text(active ? end : start, style: .timer)
-                            .monospacedDigit()
-                    }
-                    .font(.title3.weight(.semibold))
-                    .accessibilityElement(children: .combine)
                     if active {
                         ProgressView(timerInterval: start...end, countsDown: false) {
                             EmptyView()
@@ -883,20 +951,19 @@ private struct SatellitePassTimeline: View {
                         }
                         .accessibilityLabel("Pass progress")
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack {
-                            milestone("Start", date: start)
-                            Spacer(minLength: 8)
-                            milestone("Peak \(Int(pass.maxEl.rounded()))°", date: peak)
-                            Spacer(minLength: 8)
-                            milestone("End", date: end)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-
-                        VStack(alignment: .leading) {
-                            LabeledContent("Start") { Text(start, style: .time) }
-                            LabeledContent("Peak \(Int(pass.maxEl.rounded()))°") { Text(peak, style: .time) }
-                            LabeledContent("End") { Text(end, style: .time) }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        timesList
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                milestone("Start", date: start)
+                                Spacer(minLength: 0)
+                                milestone("Peak \(Int(pass.maxEl.rounded()))°", date: peak)
+                                Spacer(minLength: 0)
+                                milestone("End", date: end)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            timesList
                         }
                     }
                 }
@@ -907,13 +974,31 @@ private struct SatellitePassTimeline: View {
         }
     }
 
+    private var timesList: some View {
+        VStack(alignment: .leading) {
+            LabeledContent("Start") { timeLabel(start) }
+            LabeledContent("Peak \(Int(pass.maxEl.rounded()))°") { timeLabel(peak) }
+            LabeledContent("End") { timeLabel(end) }
+        }
+        .monospacedDigit()
+    }
+
+    @ViewBuilder
+    private func timeLabel(_ date: Date) -> some View {
+        if Calendar.current.isDate(start, inSameDayAs: date) {
+            Text(date, style: .time)
+        } else {
+            Text(date, format: .dateTime.weekday().hour().minute())
+        }
+    }
+
     private func milestone(_ title: String, date: Date) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text(date, style: .time)
-                .font(.body.monospacedDigit().weight(.medium))
+            timeLabel(date)
+                .font(.headline.monospacedDigit())
         }
         .fixedSize()
         .accessibilityElement(children: .combine)

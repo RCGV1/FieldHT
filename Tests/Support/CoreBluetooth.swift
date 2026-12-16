@@ -22,6 +22,23 @@ public let CBCentralManagerOptionRestoreIdentifierKey = "restoreIdentifier"
 public let CBConnectPeripheralOptionNotifyOnDisconnectionKey = "notifyOnDisconnection"
 public let CBCentralManagerRestoredStatePeripheralsKey = "restoredPeripherals"
 
+public nonisolated let CBATTErrorDomain = "CBATTErrorDomain"
+public nonisolated let CBErrorDomain = "CBErrorDomain"
+
+public enum CBATTError {
+    public enum Code: Int {
+        case insufficientAuthentication = 5
+        case insufficientEncryptionKeySize = 12
+        case insufficientEncryption = 15
+    }
+}
+
+public enum CBError {
+    public enum Code: Int {
+        case peerRemovedPairingInformation = 14
+    }
+}
+
 @MainActor
 public protocol CBCentralManagerDelegate: AnyObject {
     func centralManagerDidUpdateState(_ central: CBCentralManager)

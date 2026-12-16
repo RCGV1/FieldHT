@@ -17,6 +17,64 @@ final class SatelliteTrackingTests: XCTestCase {
         XCTAssertGreaterThan(exactID, alias)
     }
 
+    func testLocationAuthorizationRequiresAnExplicitGrant() {
+        let vm = SatelliteTrackingViewModel()
+        for status in [CLAuthorizationStatus.notDetermined, .restricted, .denied] {
+            vm.locationAuthorization = status
+            XCTAssertFalse(vm.isLocationAuthorized)
+        }
+        for status in [CLAuthorizationStatus.authorizedWhenInUse, .authorizedAlways] {
+            vm.locationAuthorization = status
+            XCTAssertTrue(vm.isLocationAuthorized)
+        }
+    }
+
+    func testPassStateChangesAtStartAndImmediatelyAtEnd() {
+        let pass = SatelliteTrackingViewModel.Pass(startUTC: 1_110, maxEl: 62, maxUTC: 1_410, endUTC: 1_700)
+        XCTAssertEqual(pass.phase(at: Date(timeIntervalSince1970: 0)), .upcoming)
+        XCTAssertEqual(pass.phase(at: Date(timeIntervalSince1970: 1_109.999)), .upcoming)
+        XCTAssertEqual(pass.phase(at: Date(timeIntervalSince1970: 1_110)), .active)
+        XCTAssertEqual(pass.phase(at: Date(timeIntervalSince1970: 1_699.999)), .active)
+        XCTAssertEqual(pass.phase(at: Date(timeIntervalSince1970: 1_700)), .ended)
+    }
+
+    func testPassDeadlineExcludesEndedPassAndRetainsNextPrediction() async {
+        let vm = SatelliteTrackingViewModel()
+        let id = 25_544
+        vm.selectedSatelliteId = id
+        vm.locationAuthorization = .authorizedWhenInUse
+        vm.observerLocation = CLLocation(latitude: 37, longitude: -122)
+        let now = Int(Date().timeIntervalSince1970)
+        let ended = SatelliteTrackingViewModel.Pass(startUTC: now - 500, maxEl: 56, maxUTC: now - 200, endUTC: now)
+        let upcoming = SatelliteTrackingViewModel.Pass(startUTC: now + 300, maxEl: 40, maxUTC: now + 600, endUTC: now + 900)
+        vm.favoriteSatellites = [.init(id: id, name: "ISS", footprintLat: 0, footprintLng: 0,
+                                       altitudeKm: nil, elevationDeg: nil)]
+        vm.cachePasses([ended, upcoming], for: id)
+        XCTAssertEqual(vm.selectedPassDeadline, now)
+        XCTAssertEqual(vm.selectedPasses, [upcoming])
+        let boundary = Date(timeIntervalSince1970: TimeInterval(now))
+        XCTAssertEqual(vm.trackingCountdownText(now: boundary), "In range in 5m 00s")
+        await vm.refreshAfterSelectedPass()
+        XCTAssertEqual(vm.selectedPassDeadline, upcoming.endUTC)
+        XCTAssertEqual(vm.favoriteSatellites.first?.passes, [upcoming])
+        XCTAssertEqual(vm.nowSoonSatellites.first?.passes, [upcoming])
+        XCTAssertFalse(vm.isLoadingPasses)
+    }
+
+    func testCancelledPassDeadlineLeavesPredictionUntouched() async {
+        let vm = SatelliteTrackingViewModel()
+        vm.selectedSatelliteId = 25_544
+        let now = Int(Date().timeIntervalSince1970)
+        let active = SatelliteTrackingViewModel.Pass(startUTC: now - 60, maxEl: 56, maxUTC: now + 90, endUTC: now + 240)
+        vm.cachePasses([active], for: 25_544)
+        let waiting = Task { await vm.refreshAfterSelectedPass() }
+        waiting.cancel()
+        await waiting.value
+        XCTAssertEqual(vm.selectedPasses, [active])
+        XCTAssertEqual(vm.selectedPassDeadline, active.endUTC)
+        XCTAssertFalse(vm.isLoadingPasses)
+    }
+
     func testRadioRetuneRequiresACompleteFrequencyPlanForTheSelection() {
         let viewModel = SatelliteTrackingViewModel()
         XCTAssertFalse(viewModel.canApplyFrequencyPlan)

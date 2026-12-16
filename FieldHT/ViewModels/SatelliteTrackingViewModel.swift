@@ -33,6 +33,13 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         let maxEl: Double
         let maxUTC: Int
         let endUTC: Int
+
+        enum Phase { case upcoming, active, ended }
+
+        func phase(at date: Date) -> Phase {
+            if date.timeIntervalSince1970 < Double(startUTC) { return .upcoming }
+            return date.timeIntervalSince1970 < Double(endUTC) ? .active : .ended
+        }
     }
 
     struct SatelliteRow: Identifiable {
@@ -46,7 +53,10 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         var aliases: String? = nil
     }
 
-    @Published var isLocationAuthorized: Bool = false
+    @Published var locationAuthorization: CLAuthorizationStatus = .notDetermined
+    var isLocationAuthorized: Bool {
+        locationAuthorization == .authorizedAlways || locationAuthorization == .authorizedWhenInUse
+    }
     @Published var observerLocation: CLLocation?
 
     @Published var query: String = ""
@@ -152,9 +162,31 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         selectedSatelliteId.map { upcomingPasses(for: $0) } ?? []
     }
 
+    // Keep the timer keyed to the cached pass. A new observation may hide an
+    // expired pass just before its timer fires, but must not cancel the refresh.
+    var selectedPassDeadline: Int? {
+        selectedSatelliteId.flatMap { passCache[$0]?.first?.endUTC }
+    }
+
+    func refreshAfterSelectedPass() async {
+        guard let deadline = selectedPassDeadline else { return }
+        let untilEnd = Date(timeIntervalSince1970: TimeInterval(deadline))
+        while untilEnd > .now {
+            do {
+                try await Task.sleep(for: .seconds(max(0, untilEnd.timeIntervalSinceNow)))
+            } catch { return }
+        }
+        guard !Task.isCancelled, let id = selectedSatelliteId, selectedPassDeadline == deadline,
+              isLocationAuthorized, observerLocation != nil else { return }
+        let remaining = upcomingPasses(for: id)
+        cachePasses(remaining, for: id)
+        rebuildNowSoonList()
+        if remaining.isEmpty { refreshSelectedPassIfNeeded() }
+    }
+
     private func upcomingPasses(for satelliteId: Int) -> [Pass] {
-        let now = Date().timeIntervalSince1970
-        return passCache[satelliteId, default: []].filter { Double($0.endUTC) > now }
+        let now = Date()
+        return passCache[satelliteId, default: []].filter { $0.phase(at: now) != .ended }
     }
 
     private var passCacheLocation: CLLocation?
@@ -359,21 +391,28 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func requestLocationIfNeeded() {
-        let status = locationManager.authorizationStatus
-        switch status {
-        case .authorizedAlways, .authorizedWhenInUse:
-            isLocationAuthorized = true
+        locationAuthorization = locationManager.authorizationStatus
+        if isLocationAuthorized {
             locationManager.startUpdatingLocation()
             if CLLocationManager.headingAvailable() {
                 locationManager.headingFilter = 1
                 locationManager.startUpdatingHeading()
             }
-        case .notDetermined:
-            locationManager.requestWhenInUseAuthorization()
-        default:
-            isLocationAuthorized = false
+        } else {
+            locationManager.stopUpdatingLocation()
+            locationManager.stopUpdatingHeading()
+            if isTracking { stopTracking() }
+            observerLocation = nil
             deviceHeadingDeg = nil
         }
+    }
+
+    func requestLocationAccess() {
+        guard locationManager.authorizationStatus == .notDetermined else {
+            requestLocationIfNeeded()
+            return
+        }
+        locationManager.requestWhenInUseAuthorization()
     }
 
     func refreshAbove() {
@@ -519,8 +558,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                         maxUTC: pass.maxUTC,
                         endUTC: pass.endUTC
                     )]
-                    passCache[sat.id] = mapped
-                    updatePassesInLists(satId: sat.id, passes: mapped)
+                    cachePasses(mapped, for: sat.id)
                 }
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
@@ -1466,7 +1504,8 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                 txMHz: txNom,
                 rxCTCSSHz: guessedRxTone,
                 txCTCSSHz: guessedTxTone,
-                isCustom: false
+                isCustom: false,
+                displayTitle: desc ?? (parts.isEmpty ? "Transmitter" : parts.joined(separator: " "))
             ))
         }
 
@@ -1574,8 +1613,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                     minElevation: minElevationDeg
                 ) {
                     let mapped: [Pass] = [Pass(startUTC: pass.startUTC, maxEl: pass.maxEl, maxUTC: pass.maxUTC, endUTC: pass.endUTC)]
-                    passCache[sat.id] = mapped
-                    updatePassesInLists(satId: sat.id, passes: mapped)
+                    cachePasses(mapped, for: sat.id)
                     rebuildNowSoonList()
                 }
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -1584,7 +1622,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func refreshSelectedPassIfNeeded() {
+    func refreshSelectedPassIfNeeded() {
         guard let id = selectedSatelliteId, observerLocation != nil,
               selectedPassTask == nil, upcomingPasses(for: id).isEmpty else { return }
         selectedPassTask = Task { [weak self] in
@@ -1614,8 +1652,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             ) {
                 try Task.checkCancellation()
                 let mapped: [Pass] = [Pass(startUTC: pass.startUTC, maxEl: pass.maxEl, maxUTC: pass.maxUTC, endUTC: pass.endUTC)]
-                passCache[satId] = mapped
-                updatePassesInLists(satId: satId, passes: mapped)
+                cachePasses(mapped, for: satId)
                 rebuildNowSoonList()
             }
         } catch {
@@ -1635,7 +1672,8 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         return Self.dateTimeFormatter.string(from: date)
     }
 
-    private func updatePassesInLists(satId: Int, passes: [Pass]) {
+    func cachePasses(_ passes: [Pass], for satId: Int) {
+        passCache[satId] = passes
         if let idx = favoriteSatellites.firstIndex(where: { $0.id == satId }) {
             favoriteSatellites[idx].passes = passes
         }
@@ -1683,7 +1721,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         for s in favoriteSatellites {
             if seen.contains(s.id) { continue }
-            if let next = s.passes?.first, next.startUTC <= (nowUnix + soonWindowSec), next.endUTC >= nowUnix {
+            if let next = s.passes?.first, next.startUTC <= (nowUnix + soonWindowSec), next.endUTC > nowUnix {
                 combined.append(s)
                 seen.insert(s.id)
             }
@@ -1707,7 +1745,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         guard let passes = passCache[satId] else { return nil }
         let nowUnix = Int(now.timeIntervalSince1970)
 
-        if let active = passes.first(where: { $0.startUTC <= nowUnix && $0.endUTC >= nowUnix }) {
+        if let active = passes.first(where: { $0.phase(at: now) == .active }) {
             return "In range now, ends in " + Self.formatDuration(seconds: active.endUTC - nowUnix)
         }
         if let next = passes.first(where: { $0.startUTC > nowUnix }) {
@@ -1764,7 +1802,7 @@ extension SatelliteTrackingViewModel: CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let last = locations.last else { return }
+        guard isLocationAuthorized, let last = locations.last else { return }
         let firstLocation = observerLocation == nil
         observerLocation = last
         if firstLocation { refreshSelectedPassIfNeeded() }
