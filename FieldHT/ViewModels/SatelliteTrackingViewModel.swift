@@ -91,6 +91,13 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     @Published var isTracking: Bool = false
+    @Published private(set) var trackingPassEnded = false
+    private var trackedPassEnd: Date?
+    private var passEndTask: Task<Void, Never>?
+
+    private var canRetuneDuringTracking: Bool {
+        isTracking && (trackedPassEnd.map { $0 > .now } ?? true)
+    }
 
     @Published private(set) var trackingSource: TrackingSource = .unknown
 
@@ -589,6 +596,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     func selectSatellite(_ satId: Int, name: String?) {
         if selectedSatelliteId != satId {
             if isTracking { stopTracking() }
+            trackingPassEnded = false
             clearSelectedObservation()
             cancelFrequencyFetch()
             needsFrequencyFetch = true
@@ -641,15 +649,20 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func startTrackingSelected() {
-        guard selectedSatelliteId != nil else { return }
+        guard selectedSatelliteId != nil, !isTracking else { return }
         resetRadioRetuning()
+        trackingPassEnded = false
         isTracking = true
+        scheduleTrackingPassEndIfNeeded()
         trackingSource = .unknown
         startLiveActivityIfPossible()
         startSelectedRefreshLoop()
     }
 
     func stopTracking() {
+        passEndTask?.cancel()
+        passEndTask = nil
+        trackedPassEnd = nil
         resetRadioRetuning()
         if let controller = nativeSatelliteController {
             let owner = satelliteModeOwner
@@ -657,7 +670,16 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             nativeSatelliteController = nil
             Task { [weak self] in
                 do {
-                    try await controller.leaveOwnedSatelliteMode(owner: owner)
+                    let deadline = ContinuousClock.now + .seconds(20)
+                    while try await controller.leaveOwnedSatelliteMode(owner: owner) == .transmitting {
+                        guard ContinuousClock.now < deadline else {
+                            if self?.isTracking == false {
+                                self?.errorMessage = "The radio was transmitting when tracking stopped. Exit satellite mode on the radio."
+                            }
+                            return
+                        }
+                        try await Task.sleep(for: .seconds(1))
+                    }
                 } catch {
                     if self?.isTracking == false {
                         self?.errorMessage = "Unable to end radio satellite mode: \(error.localizedDescription)"
@@ -674,6 +696,22 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         // Don't leave a scary red error when the user stops/switches.
         errorMessage = nil
+    }
+
+    private func scheduleTrackingPassEndIfNeeded() {
+        guard isTracking, trackedPassEnd == nil, let pass = selectedPasses.first else { return }
+        let deadline = Date(timeIntervalSince1970: TimeInterval(pass.endUTC))
+        trackedPassEnd = deadline
+        passEndTask = Task { [weak self] in
+            do {
+                while deadline > .now {
+                    try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                }
+            } catch { return }
+            guard !Task.isCancelled, let self, self.trackedPassEnd == deadline else { return }
+            self.stopTracking()
+            self.trackingPassEnded = true
+        }
     }
 
     func stop() {
@@ -700,7 +738,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func applyDopplerToRadio(_ channel: ChannelType, radioManager: RadioManager) {
-        guard isTracking, canApplyFrequencyPlan, radioManager.isConnected, !radioManager.isTransmitting,
+        guard canRetuneDuringTracking, canApplyFrequencyPlan, radioManager.isConnected, !radioManager.isTransmitting,
               let rx = dopplerRxMHz, let tx = dopplerTxMHz else { return }
         if shouldUseRadioSatMode(radioManager: radioManager) {
             maybeSendSatModeInfo(radioManager: radioManager, force: true)
@@ -709,7 +747,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func onDopplerUpdated(radioManager: RadioManager) {
-        guard isTracking, autoApplyEnabled, canApplyFrequencyPlan, radioManager.isConnected,
+        guard canRetuneDuringTracking, autoApplyEnabled, canApplyFrequencyPlan, radioManager.isConnected,
               !radioManager.isTransmitting, let rx = dopplerRxMHz, let tx = dopplerTxMHz else { return }
         if shouldUseRadioSatMode(radioManager: radioManager) {
             maybeSendSatModeInfo(radioManager: radioManager)
@@ -988,7 +1026,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                 self.pendingRetune = nil
                 guard !Task.isCancelled, self.retuneGeneration == generation,
                       radioManager.isConnected, radioManager.radioController === request.controller else { return }
-                guard !radioManager.isTransmitting, self.canApplyFrequencyPlan else { continue }
+                guard !radioManager.isTransmitting, self.canRetuneDuringTracking, self.canApplyFrequencyPlan else { continue }
                 guard self.retunePolicy.shouldApply(request.target, thresholdHz: self.autoApplyMinDeltaHz,
                     holdDuringReceive: self.holdRetuningWhileReceiving, isReceiving: radioManager.isReceiving,
                     force: request.force) else { continue }
@@ -1702,6 +1740,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     func cachePasses(_ passes: [Pass], for satId: Int) {
         passCache[satId] = passes
+        if satId == selectedSatelliteId { scheduleTrackingPassEndIfNeeded() }
         if let idx = favoriteSatellites.firstIndex(where: { $0.id == satId }) {
             favoriteSatellites[idx].passes = passes
         }

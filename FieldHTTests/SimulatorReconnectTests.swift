@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import Combine
 import CoreBluetooth
 import Foundation
 import XCTest
@@ -29,6 +30,7 @@ private final class RadioLinkFixture: BLEConnection {
     var recordedFrequencyModeReplies: [Data] = []
     private(set) var frequencyModeBodies: [Data] = []
     private(set) var satelliteInfoBodies: [Data] = []
+    private(set) var transmittingStatusReads = 0
     private var frequencyMode: FrequencyMode = .off
     private var previousFrequencyMode: FrequencyMode?
     private var frequencyModeBody: Data?
@@ -85,7 +87,9 @@ private final class RadioLinkFixture: BLEConnection {
             guard request.body.count == settingsBody.count else { throw ProtocolError.invalidReply }
             settingsBody = request.body
             response = Data([0])
-        case .getHTStatus: response = Data([0]) + status
+        case .getHTStatus:
+            if status[0] & 0x40 != 0 { transmittingStatusReads += 1 }
+            response = Data([0]) + status
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
             channelReads.append(slot)
@@ -771,7 +775,7 @@ final class SimulatorReconnectTests: XCTestCase {
         } catch ProtocolError.invalidReply {}
     }
 
-    func testSatelliteModeExitRequiresOwnershipAndPreservesSplit() async throws {
+    func testSatelliteModeExitRequiresOwnershipAndRestoresPriorFrequencies() async throws {
         let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
         let radio = RadioController(connection: CommandConnection(bleConnection: link))
         try await radio.connect()
@@ -786,8 +790,8 @@ final class SimulatorReconnectTests: XCTestCase {
         XCTAssertEqual(link.frequencyModeWrites, [.satellite, .off])
         let body = try XCTUnwrap(link.frequencyModeBodies.last)
         let exit = try ProtocolDecoder.decodeFrequencyModeStatus(body)
-        XCTAssertEqual(exit.rxMHz, 145.8, accuracy: 0.000_001)
-        XCTAssertEqual(exit.txMHz, 145.99, accuracy: 0.000_001)
+        XCTAssertEqual(exit.rxMHz, 146.52, accuracy: 0.000_001)
+        XCTAssertEqual(exit.txMHz, 146.52, accuracy: 0.000_001)
     }
 
     func testOwnedSatelliteExitLeavesTransmitAndNewModesAlone() async throws {
@@ -815,6 +819,52 @@ final class SimulatorReconnectTests: XCTestCase {
         try await radio.leaveOwnedSatelliteMode(owner: owner)
         XCTAssertEqual(link.frequencyModeWrites, [.satellite, .scanUp, .satellite])
     }
+
+    func testSatellitePassEndsAndRestoresRadioAfterTransmission() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let vm = SatelliteTrackingViewModel()
+        // Let the simulator deliver its initial permission callback before starting the fixture session.
+        let locationReady = expectation(description: "Initial location authorization callback")
+        let location = vm.$locationAuthorization.dropFirst().prefix(1).sink { _ in locationReady.fulfill() }
+        await fulfillment(of: [locationReady], timeout: 2)
+        withExtendedLifetime(location) {}
+        let satID = 25_544
+        vm.selectedSatelliteId = satID
+        vm.nominalRxMHz = 145.8
+        vm.nominalTxMHz = 145.99
+        vm.startTrackingSelected()
+        vm.dopplerRxMHz = 145.801
+        vm.dopplerTxMHz = 145.989
+        vm.applyDopplerToRadio(.a, radioManager: manager)
+        try await waitUntil { !link.frequencyModeWrites.isEmpty || vm.errorMessage != nil }
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite])
+        _ = try await radio.getFrequencyScanStatus()
+        link.setRadioTransmitting(true)
+        defer { link.setRadioTransmitting(false) }
+        let now = Int(Date().timeIntervalSince1970)
+        let active = SatelliteTrackingViewModel.Pass(startUTC: now - 100, maxEl: 54, maxUTC: now - 30, endUTC: now + 2)
+        let next = SatelliteTrackingViewModel.Pass(startUTC: now + 500, maxEl: 43, maxUTC: now + 650, endUTC: now + 800)
+        vm.cachePasses([active, next], for: satID)
+
+        try await waitUntil { vm.trackingPassEnded }
+        try await waitUntil { link.transmittingStatusReads > 0 }
+        XCTAssertFalse(vm.isTracking)
+        XCTAssertNil(vm.dopplerRxMHz)
+        XCTAssertEqual(vm.selectedPasses, [next])
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite])
+
+        link.setRadioTransmitting(false)
+        try await waitUntil { link.frequencyModeWrites == [.satellite, .off] }
+        let restored = try ProtocolDecoder.decodeFrequencyModeStatus(XCTUnwrap(link.frequencyModeBodies.last))
+        XCTAssertEqual(restored.rxMHz, 146.52, accuracy: 0.000_001)
+        XCTAssertEqual(restored.txMHz, 146.52, accuracy: 0.000_001)
+    }
+
 
     private func makeFixture() -> (RadioManager, RadioLinkFixture, UUID) {
         let id = UUID()

@@ -13,7 +13,7 @@ public class RadioController: ObservableObject {
     private let connection: CommandConnection
     private let frequencyModePermit = AsyncSemaphore(value: 1)
     private var frequencyModeSession = UUID()
-    private var ownedSatelliteMode: (id: UUID, rxHz: UInt32, txHz: UInt32)?
+    private var ownedSatelliteMode: (id: UUID, rxHz: UInt32, txHz: UInt32, previous: FrequencyModeStatus?)?
     
     @Published public private(set) var state: RadioState?
     @Published public private(set) var frequencyScanStatus: FrequencyModeStatus?
@@ -985,7 +985,22 @@ public class RadioController: ObservableObject {
 
         let rxHzX = UInt32((rxMHz * 1_000_000.0).rounded())
         let txHzX = UInt32((txMHz * 1_000_000.0).rounded())
-        if ownedSatelliteMode?.id != satelliteOwner { ownedSatelliteMode = nil }
+        var previous: FrequencyModeStatus?
+        if let satelliteOwner {
+            if let ownedSatelliteMode, ownedSatelliteMode.id == satelliteOwner {
+                previous = ownedSatelliteMode.previous
+            } else {
+                let current = try? await connection.getFreqModeStatus()
+                try Task.checkCancellation()
+                guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+                guard !isPerformingMaintenance, !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+                if let current, current.mode == .off, current.rxMHz > 0, current.txMHz > 0 {
+                    previous = current
+                } else {
+                    previous = ownedSatelliteMode?.previous
+                }
+            }
+        }
         try await connection.setFreqModeParameters(
             rxFreqHzX: rxHzX,
             txFreqHzX: txHzX,
@@ -996,33 +1011,47 @@ public class RadioController: ObservableObject {
             includeExtendedParameters: supportsExtendedFrequencyModeParameters
         )
         if session == frequencyModeSession {
-            ownedSatelliteMode = satelliteOwner.map { ($0, rxHzX, txHzX) }
+            ownedSatelliteMode = satelliteOwner.map { ($0, rxHzX, txHzX, previous) }
         }
         if !supportsFrequencyScanStatusNotifications { _ = try await connection.getFreqModeStatus() }
     }
 
+    enum SatelliteModeExit: Equatable {
+        case finished
+        case transmitting
+    }
+
     /// Leave native satellite mode only if the previous command still matches this tracking session.
-    func leaveOwnedSatelliteMode(owner: UUID) async throws {
+    @discardableResult
+    func leaveOwnedSatelliteMode(owner: UUID) async throws -> SatelliteModeExit {
         let session = frequencyModeSession
         await frequencyModePermit.wait()
         defer { frequencyModePermit.signal() }
         try Task.checkCancellation()
         guard session == frequencyModeSession, isConnected, !isPerformingMaintenance,
-              let owned = ownedSatelliteMode, owned.id == owner, !status.isInTx else { return }
-        ownedSatelliteMode = nil
-
-        guard !(try await connection.getStatus()).isInTx else { return }
+              let owned = ownedSatelliteMode, owned.id == owner else { return .finished }
+        guard !(try await connection.getStatus()).isInTx else { return .transmitting }
         let mode = try await connection.getFreqModeStatus()
-        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance, !status.isInTx,
-              mode.mode == .satellite, Int((mode.rxMHz * 1_000_000).rounded()) == Int(owned.rxHz),
-              Int((mode.txMHz * 1_000_000).rounded()) == Int(owned.txHz) else { return }
+        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance else { return .finished }
+        guard mode.mode == .satellite, Int((mode.rxMHz * 1_000_000).rounded()) == Int(owned.rxHz),
+              Int((mode.txMHz * 1_000_000).rounded()) == Int(owned.txHz) else {
+            ownedSatelliteMode = nil
+            return .finished
+        }
+        guard !status.isInTx else { return .transmitting }
         try Task.checkCancellation()
+        let previous = owned.previous
         try await connection.setFreqModeParameters(
-            rxFreqHzX: owned.rxHz, txFreqHzX: owned.txHz,
-            rxSubAudio: mode.rxSubAudio, txSubAudio: mode.txSubAudio,
-            mode: .off, step: mode.step,
-            includeExtendedParameters: supportsExtendedFrequencyModeParameters
+            rxFreqHzX: previous.map { UInt32(($0.rxMHz * 1_000_000).rounded()) } ?? owned.rxHz,
+            txFreqHzX: previous.map { UInt32(($0.txMHz * 1_000_000).rounded()) } ?? owned.txHz,
+            rxSubAudio: previous == nil ? mode.rxSubAudio : previous?.rxSubAudio,
+            txSubAudio: previous == nil ? mode.txSubAudio : previous?.txSubAudio,
+            mode: .off, step: previous?.step ?? mode.step,
+            includeExtendedParameters: supportsExtendedFrequencyModeParameters,
+            readAcknowledgment: deviceInfo.firmwareVersion >= 147
         )
+        if session == frequencyModeSession { ownedSatelliteMode = nil }
+        return .finished
     }
 
     public func setFrequencyScan(

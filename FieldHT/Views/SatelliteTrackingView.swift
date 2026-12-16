@@ -329,6 +329,11 @@ struct SatelliteTrackingView: View {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.subheadline)
                 }
+                if vm.trackingPassEnded {
+                    Label("Pass ended. Tracking stopped.", systemImage: "checkmark.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
                 if hasLocation {
                     passSummary
                     if vm.isTracking {
