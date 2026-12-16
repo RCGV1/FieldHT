@@ -3,26 +3,40 @@ import SwiftUI
 struct SatelliteSearchView: View {
     @ObservedObject var vm: SatelliteTrackingViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var searchText = ""
 
     private var trimmed: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var favorites: [SatelliteTrackingViewModel.SatelliteRow] {
-        vm.catalogFavorites
-    }
-
-    private var upcoming: [SatelliteTrackingViewModel.SatelliteRow] {
-        Array(vm.nowSoonSatellites.lazy.filter { !vm.favoriteSatelliteIds.contains($0.id) }.prefix(6))
+    // Refresh an open browser at pass boundaries even when tracking is idle.
+    private var passBoundaries: [Date] {
+        let rows = vm.nowSoonSatellites + vm.catalogFavorites + vm.searchResults
+        let times = rows.flatMap { row in
+            (row.passes ?? []).flatMap { [$0.startUTC, $0.endUTC] }
+        }
+        return Set(times).sorted().map { Date(timeIntervalSince1970: TimeInterval($0)) }
     }
 
     var body: some View {
+        let now = Date()
+        TimelineView(.explicit([now] + passBoundaries.filter { $0 > now })) { context in
+            satelliteList(now: max(context.date, now))
+        }
+    }
+
+    private func satelliteList(now: Date) -> some View {
         List {
+            if vm.isTracking {
+                Label("Choosing another satellite stops tracking.", systemImage: "info.circle")
+                    .font(.subheadline)
+                    .listRowBackground(Color.clear)
+            }
             if trimmed.isEmpty {
-                browseSections
+                browseSections(now: now)
             } else {
-                resultSections
+                resultSections(now: now)
             }
         }
         .listStyle(.insetGrouped)
@@ -36,7 +50,7 @@ struct SatelliteSearchView: View {
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Name, callsign, or NORAD ID"
+            prompt: dynamicTypeSize.isAccessibilitySize ? "Name or ID" : "Name, callsign, or NORAD ID"
         )
         .onChange(of: searchText, initial: true) { vm.updateSearch(searchText) }
         .task { vm.warmSatelliteSearchIndex() }
@@ -44,15 +58,20 @@ struct SatelliteSearchView: View {
     }
 
     @ViewBuilder
-    private var browseSections: some View {
+    private func browseSections(now: Date) -> some View {
+        let upcoming = Array(vm.nowSoonSatellites.lazy.filter {
+            passDetail(for: $0, now: now) != nil
+        }.prefix(6))
+        let shown = Set(upcoming.map(\.id))
+        let favorites = vm.catalogFavorites.filter { !shown.contains($0.id) }
         if !upcoming.isEmpty {
             Section("Visible or Upcoming") {
-                ForEach(upcoming) { browserRow(for: $0) }
+                ForEach(upcoming) { browserRow(for: $0, now: now) }
             }
         }
         if !favorites.isEmpty {
-            Section("Favorites") {
-                ForEach(favorites) { browserRow(for: $0) }
+            Section(upcoming.isEmpty ? "Favorites" : "Other Favorites") {
+                ForEach(favorites) { browserRow(for: $0, now: now) }
             }
         }
         if upcoming.isEmpty && favorites.isEmpty {
@@ -65,10 +84,10 @@ struct SatelliteSearchView: View {
     }
 
     @ViewBuilder
-    private var resultSections: some View {
+    private func resultSections(now: Date) -> some View {
         if !vm.searchResults.isEmpty {
             Section("Results") {
-                ForEach(vm.searchResults) { browserRow(for: $0) }
+                ForEach(vm.searchResults) { browserRow(for: $0, now: now) }
             }
         }
 
@@ -98,7 +117,7 @@ struct SatelliteSearchView: View {
         }
     }
 
-    private func browserRow(for satellite: SatelliteTrackingViewModel.SatelliteRow) -> some View {
+    private func browserRow(for satellite: SatelliteTrackingViewModel.SatelliteRow, now: Date) -> some View {
         let selected = vm.selectedSatelliteId == satellite.id
         let favorite = vm.favoriteSatelliteIds.contains(satellite.id)
         let lockedFavorite = favorite && satellite.id == 25544
@@ -111,15 +130,16 @@ struct SatelliteSearchView: View {
                     Text(satellite.name)
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text("NORAD \(String(satellite.id))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let detail = passDetail(for: satellite) {
+                    if let detail = passDetail(for: satellite, now: now) {
                         Text(detail)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
+                    Text("NORAD \(String(satellite.id))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
@@ -157,17 +177,19 @@ struct SatelliteSearchView: View {
         .padding(.vertical, 2)
     }
 
-    private func passDetail(for satellite: SatelliteTrackingViewModel.SatelliteRow) -> String? {
-        let now = Date()
+    private func passDetail(for satellite: SatelliteTrackingViewModel.SatelliteRow, now: Date) -> String? {
+        guard vm.isLocationAuthorized, vm.observerLocation != nil else { return nil }
         if let pass = satellite.passes?.first(where: { Double($0.endUTC) > now.timeIntervalSince1970 }) {
+            let peak = "peak \(Int(pass.maxEl.rounded()))°"
             let start = Date(timeIntervalSince1970: TimeInterval(pass.startUTC))
             if start <= now {
                 let end = Date(timeIntervalSince1970: TimeInterval(pass.endUTC))
-                return "Visible until \(end.formatted(date: .omitted, time: .shortened))"
+                return "Visible until \(end.formatted(date: .omitted, time: .shortened)) · \(peak)"
             }
-            return "Next pass \(start.formatted(date: .abbreviated, time: .shortened))"
+            let dateStyle: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(start) ? .omitted : .abbreviated
+            return "Starts \(start.formatted(date: dateStyle, time: .shortened)) · \(peak)"
         }
-        if let elevation = satellite.elevationDeg, elevation > 0 {
+        if satellite.passes?.isEmpty != false, let elevation = satellite.elevationDeg, elevation.isFinite, elevation > 0 {
             return "Visible at \(Int(elevation.rounded()))° elevation"
         }
         return nil

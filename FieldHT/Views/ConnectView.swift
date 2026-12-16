@@ -1,10 +1,38 @@
 import SwiftUI
 import CoreBluetooth
 
+/// A display identifier derived from the iPhone's CoreBluetooth peer ID.
+struct LocalRadioID {
+    let code: String
+    let tint: Color
+
+    init(_ id: UUID, among peers: [UUID]) {
+        let digits = id.uuidString.filter { $0 != "-" }
+        let others = peers.filter { $0 != id }.map { $0.uuidString.filter { $0 != "-" } }
+        var length = 6
+        while length < digits.count && others.contains(where: { $0.prefix(length) == digits.prefix(length) }) {
+            length += 2
+        }
+        code = String(digits.prefix(length))
+        let colors: [Color] = [.indigo, .teal, .blue, .pink, .purple, .orange]
+        // Fold all bytes deterministically. Color may repeat, so always show the code.
+        let index = withUnsafeBytes(of: id.uuid) { $0.reduce(UInt8(0), ^) }
+        tint = colors[Int(index) % colors.count]
+    }
+
+    var label: some View {
+        Text("Local ID \(code)")
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(Color.primary)
+            .accessibilityLabel("Local ID \(code.map(String.init).joined(separator: " "))")
+    }
+}
+
 struct ConnectView: View {
     @EnvironmentObject var radioManager: RadioManager
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .title3) private var radioIconSize: CGFloat = 28
     @StateObject private var scanner = BLEScanner()
     @State private var selectedDevice: DiscoveredDevice?
     @State private var scanState: ScanState = .idle
@@ -29,6 +57,10 @@ struct ConnectView: View {
 
     private var nearbyDevices: [DiscoveredDevice] {
         scanner.discoveredDevices.filter { $0.id != radioManager.lastPairedDeviceUUID }
+    }
+
+    private var radioIDs: [UUID] {
+        nearbyDevices.map(\.id) + [radioManager.lastPairedDeviceUUID].compactMap { $0 }
     }
 
     private var shouldShowPairingInstructions: Bool {
@@ -241,30 +273,37 @@ struct ConnectView: View {
     }
 
     private var radioIdentity: some View {
-        HStack(spacing: 12) {
-            Image(systemName: radioManager.isConnected && !isBusy ? "checkmark.circle.fill" : "radio")
-                .font(.title2)
-                .foregroundStyle(radioManager.isConnected && !isBusy ? Color.green : Color.accentColor)
-                .accessibilityHidden(true)
+        let id = selectedRadio?.id ?? radioManager.lastPairedDeviceUUID
+        let identity = id.map { LocalRadioID($0, among: radioIDs) }
+        return HStack(spacing: 12) {
+            radioIcon(tint: identity?.tint ?? Color.accentColor)
             VStack(alignment: .leading, spacing: 3) {
-                Text(radioName)
+                Text(selectedRadio?.name ?? (hasSavedRadio ? savedRadioName : "Radio"))
                     .font(.headline)
-                Text(connectionStatus)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                identity?.label
+                HStack(spacing: 4) {
+                    if radioManager.isConnected && !isBusy {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                    }
+                    Text(connectionStatus)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
             }
             .accessibilityElement(children: .combine)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var radioName: String {
+    private var selectedRadio: DiscoveredDevice? {
         if let selectedDevice,
            selectedDevice.id == radioManager.lastPairedDeviceUUID ||
            (radioManager.isConnecting && !radioManager.isAutoReconnecting) {
-            return selectedDevice.name
+            return selectedDevice
         }
-        return hasSavedRadio ? savedRadioName : "Radio"
+        return nil
     }
 
     private var connectionStatus: String {
@@ -284,24 +323,26 @@ struct ConnectView: View {
             if let connectionError, !hasSavedRadio {
                 Text(connectionError).foregroundStyle(.secondary)
             }
+            let ids = radioIDs
             ForEach(nearbyDevices) { device in
+                let identity = ids.count > 1 ? LocalRadioID(device.id, among: ids) : nil
                 Button {
                     connectToDevice(device)
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "radio")
-                            .font(.title3)
-                            .accessibilityHidden(true)
+                        radioIcon(tint: identity?.tint ?? Color.accentColor)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(device.name)
                                 .font(.headline)
                                 .foregroundStyle(Color.primary)
+                            identity?.label
                             Text(signalLabel(for: device.rssi))
                                 .font(.subheadline)
                                 .foregroundStyle(Color.secondary)
+                            if dynamicTypeSize.isAccessibilitySize { Text("Connect") }
                         }
                         Spacer(minLength: 0)
-                        Text("Connect")
+                        if !dynamicTypeSize.isAccessibilitySize { Text("Connect") }
                     }
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -329,6 +370,15 @@ struct ConnectView: View {
         } footer: {
             if shouldShowPairingInstructions { pairingInstructions }
         }
+    }
+
+    private func radioIcon(tint: Color) -> some View {
+        Image("UVProOutline")
+            .resizable()
+            .scaledToFit()
+            .frame(width: min(radioIconSize, 38), height: min(radioIconSize, 38))
+            .foregroundStyle(tint)
+            .accessibilityHidden(true)
     }
 
     private func signalLabel(for rssi: Int) -> String {

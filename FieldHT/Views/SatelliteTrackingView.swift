@@ -203,7 +203,7 @@ struct SatelliteTrackingView: View {
                 Button {
                     showingSearch = true
                 } label: {
-                    Image(systemName: "magnifyingglass")
+                    Text("Browse")
                 }
                 .accessibilityLabel("Browse satellites")
             }
@@ -826,7 +826,7 @@ struct SatelliteTrackingView: View {
                     Text(shortSummary(for: sat))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("NORAD \(sat.id)")
+                    Text("NORAD \(String(sat.id))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
