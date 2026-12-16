@@ -52,6 +52,7 @@ final class MacRadioSession {
     private var channelLoadID: UUID?
     private var channelGroupID = UUID()
     private var refreshGroupSettings = false
+    private var loadedRegionNames = Set<Int>()
     private var batteryTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var transportCleanup: Task<Void, Never>?
@@ -233,6 +234,7 @@ final class MacRadioSession {
     private func clearRadioState() {
         channelLoadID = nil
         channelGroupID = UUID()
+        loadedRegionNames.removeAll()
         refreshGroupSettings = false
         loadingChannels = false; performingCommand = false
         deviceInfo = nil; settings = nil; status = nil; frequencyRanges = nil
@@ -300,7 +302,7 @@ final class MacRadioSession {
         }
     }
 
-    func refreshChannels() {
+    func refreshChannels(refreshGroupNames: Bool = false) {
         guard connected, !loadingChannels, !audio.transmitting, let info = deviceInfo else { return }
         loadingChannels = true
         let token = epoch
@@ -347,12 +349,14 @@ final class MacRadioSession {
             self.loadingChannels = false
             self.channelLoadMessage = "Loaded \(self.channels.count) channels" + (failures > 0 ? "; \(failures) failed. Refresh to retry." : "")
             if !self.audio.enabled {
-                for index in self.regionNames.indices {
+                for index in self.regionNames.indices where refreshGroupNames || !self.loadedRegionNames.contains(index) {
                     guard !Task.isCancelled, self.channelLoadID == loadID, self.channelGroupID == groupID,
                           self.connected, !self.audio.enabled else { return }
                     if let name = try? await self.readRegionName(index),
-                       self.epoch == token, self.regionNames.indices.contains(index), !name.isEmpty {
-                        self.regionNames[index] = name
+                       self.epoch == token, self.channelLoadID == loadID, self.channelGroupID == groupID,
+                       self.regionNames.indices.contains(index) {
+                        self.loadedRegionNames.insert(index)
+                        if !name.isEmpty { self.regionNames[index] = name }
                     }
                 }
             }

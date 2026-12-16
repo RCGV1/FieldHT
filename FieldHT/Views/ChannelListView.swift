@@ -28,7 +28,6 @@ struct ChannelListView: View {
     @State private var importStatusMessage = "Analyzing\u{2026}"
     @State private var isDocumentImporting = false
     @State private var reviewedPlan: ChannelPlanReview?
-    @State private var showRepeaterImportPicker = false
 
     private let maxRetries = 3
     
@@ -48,9 +47,14 @@ struct ChannelListView: View {
         return "Syncing with radio..."
     }
 
+    private var channelActionsDisabled: Bool { isHydrating || isImporting || isDocumentImporting || viewModel.isSaving }
+
     var body: some View {
         ZStack {
             List {
+                if isHydrating {
+                    Section { ProgressView(overlayMessage) }
+                }
                 if !viewModel.regions.isEmpty {
                     Section(header: Text("Current Memory Group")) {
                         Picker("Active Group", selection: Binding(
@@ -83,16 +87,6 @@ struct ChannelListView: View {
                         }
                         .disabled(isHydrating || isImporting || isDocumentImporting)
 
-                        Menu {
-                            Link("Search on RepeaterBook", destination: ChirpChannelImporter.repeaterBookURL)
-                            Link("How to Export CHIRP CSV",
-                                 destination: URL(string: "https://www.repeaterbook.com/wiki/doku.php?id=chirp")!)
-                            Button("Import RepeaterBook CHIRP CSV") { showRepeaterImportPicker = true }
-                        } label: {
-                            Label("Find Repeaters", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                        .disabled(isHydrating || isImporting || isDocumentImporting)
-
                         if let error = importError {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -107,9 +101,9 @@ struct ChannelListView: View {
                     }
                 }
 
-                if viewModel.isLoading {
+                if viewModel.isLoading, !isHydrating {
                     ProgressView("Loading channels...")
-                } else if viewModel.channels.isEmpty {
+                } else if viewModel.channels.isEmpty, !isHydrating {
                     ContentUnavailableView(
                         "No Channels Yet",
                         systemImage: "waveform.badge.magnifyingglass",
@@ -120,13 +114,14 @@ struct ChannelListView: View {
                         NavigationLink(destination: ChannelDetailView(channel: channel, viewModel: viewModel)) {
                             ChannelRowView(channel: channel)
                         }
-                        .disabled(isHydrating || isImporting || isDocumentImporting || viewModel.isSaving)
+                        .disabled(channelActionsDisabled)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
                                 viewModel.deleteChannel(channel)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .disabled(channelActionsDisabled)
                         }
                         .swipeActions(edge: .leading) {
                             Button {
@@ -139,7 +134,9 @@ struct ChannelListView: View {
                                 Label("Insert Before", systemImage: "plus.rectangle.on.rectangle")
                             }
                             .tint(.blue)
+                            .disabled(channelActionsDisabled)
                         }
+                        .moveDisabled(channelActionsDisabled)
                     }
                     .onMove { source, destination in
                         viewModel.moveChannels(fromOffsets: source, toOffset: destination)
@@ -151,16 +148,16 @@ struct ChannelListView: View {
                                 NavigationLink(destination: ChannelDetailView(channel: channel, viewModel: viewModel)) {
                                     ChannelRowView(channel: channel, isVFO: true)
                                 }
-                                .disabled(isHydrating || isImporting || isDocumentImporting || viewModel.isSaving)
+                                .disabled(channelActionsDisabled)
                             }
                         }
                     }
                 }
             }
-            .blur(radius: isHydrating || isImporting || isDocumentImporting || viewModel.isSaving ? 3 : 0)
+            .blur(radius: isImporting || isDocumentImporting || viewModel.isSaving ? 3 : 0)
 
-            // Hydration/Import/Saving loading overlay
-            if isHydrating || isImporting || isDocumentImporting || viewModel.isSaving {
+            // Keep destructive actions blocked during import and save.
+            if isImporting || isDocumentImporting || viewModel.isSaving {
                 ZStack {
                     Color.black.opacity(0.3)
                         .ignoresSafeArea()
@@ -222,18 +219,10 @@ struct ChannelListView: View {
         }
         .onChange(of: radioManager.isConnected) { _, isConnected in
             if isConnected {
-                // Wait for hydration
-                Task {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    let shouldHydrate = await MainActor.run {
-                        viewModel.setRadioController(radioManager.radioController)
-                        viewModel.loadChannels()
-                        return needsRadioHydration(radioManager.radioController)
-                    }
-
-                    if shouldHydrate {
-                        await hydrateAndReload()
-                    }
+                let controller = radioManager.radioController
+                viewModel.setRadioController(controller)
+                if needsRadioHydration(controller) {
+                    Task { await hydrateAndReload() }
                 }
             } else {
                 viewModel.setRadioController(nil)
@@ -257,13 +246,6 @@ struct ChannelListView: View {
             allowsMultipleSelection: false
         ) { result in
             Task { await handleDocumentImport(result: result) }
-        }
-        .fileImporter(
-            isPresented: $showRepeaterImportPicker,
-            allowedContentTypes: [.commaSeparatedText, .plainText],
-            allowsMultipleSelection: false
-        ) { result in
-            Task { await handleImport(result: result, fromRepeaterBook: true) }
         }
         .sheet(item: $reviewedPlan) { review in
             NavigationStack {
@@ -386,7 +368,7 @@ struct ChannelListView: View {
     
     // MARK: - CSV Import
 
-    private func handleImport(result: Result<[URL], Error>, fromRepeaterBook: Bool = false) async {
+    private func handleImport(result: Result<[URL], Error>) async {
         await MainActor.run {
             isImporting = true
             importError = nil
@@ -412,14 +394,9 @@ struct ChannelListView: View {
 
             let csvString = try String(contentsOf: fileURL, encoding: .utf8)
             if let plan = try ChirpChannelImporter.parse(csvString) {
-                reviewedPlan = try await prepareChannelPlanReview(
-                    plan, attribution: fromRepeaterBook ? "Data courtesy of RepeaterBook.com" : nil
-                )
+                reviewedPlan = try await prepareChannelPlanReview(plan)
                 isImporting = false
                 return
-            }
-            guard !fromRepeaterBook else {
-                throw CSVImportError.invalidFormat("Choose CHIRP from the Export menu on RepeaterBook.")
             }
             let channels = try parseCSV(csvString)
 
@@ -486,7 +463,7 @@ struct ChannelListView: View {
         }
     }
 
-    private func prepareChannelPlanReview(_ plan: ChannelPlan, attribution: String? = nil) async throws -> ChannelPlanReview {
+    private func prepareChannelPlanReview(_ plan: ChannelPlan) async throws -> ChannelPlanReview {
         guard let controller = radioManager.radioController, controller.isConnected else {
             throw ChannelPlanError.invalid("Connect to your radio to review the target memory group.")
         }
@@ -505,7 +482,7 @@ struct ChannelListView: View {
         }
         let groupName = controller.regionNames.indices.contains(region) ? controller.regionNames[region] : "Group \(region + 1)"
         return ChannelPlanReview(plan: plan, controller: controller, region: region, groupName: groupName,
-                                 slots: slots, ranges: controller.frequencyRanges, attribution: attribution)
+                                 slots: slots, ranges: controller.frequencyRanges)
     }
 
     private func commitReviewedChannels(_ writes: [ReviewedChannelWrite], review: ChannelPlanReview) async {

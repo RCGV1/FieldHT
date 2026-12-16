@@ -446,6 +446,14 @@ final class MacOfflineIntegrationTests: XCTestCase {
         defer { session.disconnect() }
         XCTAssertTrue(session.memoryChannels.contains { $0.channelID == 29 })
 
+        let nameDeadline = ContinuousClock.now + .seconds(1)
+        while session.regionNames.last != "Fixture 2", ContinuousClock.now < nameDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let initialNameReads = peer.regionNameReads
+        XCTAssertEqual(initialNameReads, 2)
+
+        let changeStarted = ContinuousClock.now
         peer.groupChangeBeforeNextChannelReply = (region: 1, selectedSlot: 4)
         session.refreshChannels()
         try await waitForReady(session)
@@ -454,10 +462,8 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertFalse(session.memoryChannels.contains { $0.name == "Local Test" })
         XCTAssertEqual(session.channel(for: .a)?.name, "Group Two")
         XCTAssertEqual(session.settings?.channelA, 4)
-        let nameDeadline = ContinuousClock.now + .seconds(1)
-        while session.regionNames.last != "Fixture 2", ContinuousClock.now < nameDeadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        XCTAssertEqual(peer.regionNameReads, initialNameReads)
+        print("Mac command fixture: switched and synced a 30-slot group in \(ContinuousClock.now - changeStarted), with no repeated group-name reads.")
         XCTAssertEqual(session.regionNames, ["Fixture 1", "Fixture 2"])
     }
 

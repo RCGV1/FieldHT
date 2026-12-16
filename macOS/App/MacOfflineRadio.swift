@@ -33,6 +33,7 @@ final class MacOfflineRadio: MacSessionTransport {
     var rejectedSlot: Int?
     var remainingRejectedDeviceInfoReads = 0
     var groupChangeBeforeNextChannelReply: (region: Int, selectedSlot: Int)?
+    private(set) var regionNameReads = 0
     private(set) var connectionAttempts: [ContinuousClock.Instant] = []
 
     init(supportsAudio: Bool = false,
@@ -200,6 +201,7 @@ final class MacOfflineRadio: MacSessionTransport {
             }
             return Data([0])
         case .readRegionName:
+            regionNameReads += 1
             guard let index = body.first, index < 2 else { return Data([5]) }
             let name = index == 0 ? "Fixture 1" : "Fixture 2"
             return Data([0, index]) + ProtocolEncoder.encodeWriteRegionNameNameOnly(name)

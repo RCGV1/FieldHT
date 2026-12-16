@@ -211,6 +211,33 @@ private enum ScanOperationState: Equatable {
     }
 }
 
+struct NativeScanStart {
+    enum Observation: Equatable {
+        case awaitingConfirmation
+        case active
+        case ended
+        case unconfirmed
+    }
+
+    private let mode: FrequencyMode
+    private let deadline: ContinuousClock.Instant
+    private var confirmed = false
+
+    init(mode: FrequencyMode, sentAt: ContinuousClock.Instant) {
+        self.mode = mode
+        deadline = sentAt + .seconds(1)
+    }
+
+    mutating func observe(_ status: FrequencyModeStatus, at time: ContinuousClock.Instant) -> Observation {
+        if status.mode == mode {
+            confirmed = true
+            return .active
+        }
+        if confirmed { return .ended }
+        return time < deadline ? .awaitingConfirmation : .unconfirmed
+    }
+}
+
 struct AdvancedFrequencyScanView: View {
     @EnvironmentObject private var radioManager: RadioManager
     @StateObject private var scanStore = AdvancedFrequencyScanStore()
@@ -561,8 +588,11 @@ struct AdvancedFrequencyScanView: View {
                 let initialStatus = try await radioManager.getFrequencyScanStatus()
                 currentReceiveTone = initialStatus.rxSubAudio
                 currentTransmitTone = initialStatus.txSubAudio
+                try Task.checkCancellation()
+                let sentAt = ContinuousClock.now
+                lastFrequencyScanNotificationAt = .now
                 try await sendFrequencyMode(mode)
-                try await monitorNativeScan(direction: direction, mode: mode)
+                try await monitorNativeScan(direction: direction, mode: mode, sentAt: sentAt)
             } catch is CancellationError {
                 return
             } catch {
@@ -649,10 +679,37 @@ struct AdvancedFrequencyScanView: View {
         )
     }
 
-    private func monitorNativeScan(direction: Int, mode: FrequencyMode) async throws {
+    private func monitorNativeScan(
+        direction: Int, mode: FrequencyMode, sentAt: ContinuousClock.Instant
+    ) async throws {
+        var start = NativeScanStart(mode: mode, sentAt: sentAt)
         while !Task.isCancelled && isScanning {
             try await Task.sleep(nanoseconds: 100_000_000)
             guard let status = try await nextFrequencyScanStatus() else { continue }
+            try Task.checkCancellation()
+
+            switch start.observe(status, at: .now) {
+            case .awaitingConfirmation:
+                continue
+            case .unconfirmed:
+                operation = .idle
+                scanMonitoringTask = nil
+                scanError = "The radio did not confirm that scanning started."
+                return
+            case .ended:
+                updateLiveStatus(status)
+                if status.isTuned {
+                    scanStore.recordHit(frequencyMHz: status.rxMHz)
+                    operation = .held(direction: direction)
+                    startHeldMonitoring(direction: direction)
+                } else {
+                    operation = .idle
+                }
+                scanMonitoringTask = nil
+                return
+            case .active:
+                break
+            }
 
             if hasReachedScanBoundary(status, direction: direction) {
                 updateLiveStatus(status)
@@ -669,12 +726,6 @@ struct AdvancedFrequencyScanView: View {
                 scanStore.recordHit(frequencyMHz: status.rxMHz)
             }
 
-            guard status.mode == mode else {
-                operation = status.isTuned ? .held(direction: direction) : .idle
-                scanMonitoringTask = nil
-                return
-            }
-
             guard status.isTuned else { continue }
 
             if scanStore.autoContinue {
@@ -682,7 +733,10 @@ struct AdvancedFrequencyScanView: View {
                     try await stopAtScanBoundary(direction: direction)
                     return
                 }
+                let sentAt = ContinuousClock.now
+                lastFrequencyScanNotificationAt = .now
                 try await sendFrequencyMode(mode)
+                start = NativeScanStart(mode: mode, sentAt: sentAt)
             } else {
                 operation = .held(direction: direction)
                 scanMonitoringTask = nil
@@ -775,12 +829,12 @@ struct AdvancedFrequencyScanView: View {
            let controller = radioManager.radioController,
            let updatedAt = controller.frequencyScanStatusUpdatedAt,
            let notificationStatus = controller.frequencyScanStatus {
-            if updatedAt != lastFrequencyScanNotificationAt {
+            if lastFrequencyScanNotificationAt.map({ updatedAt > $0 }) ?? true {
                 lastFrequencyScanNotificationAt = updatedAt
                 return notificationStatus
             }
 
-            if Date.now.timeIntervalSince(updatedAt) < 0.75 {
+            if updatedAt == lastFrequencyScanNotificationAt, Date.now.timeIntervalSince(updatedAt) < 0.75 {
                 return nil
             }
         }

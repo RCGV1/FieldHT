@@ -13,6 +13,20 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionWrites: [UInt8] = []
     var mismatchedChannelID: Int?
     var channelRecords = [Int: Channel]()
+    var memorySlotCount: UInt8 = 2
+    func selectMemorySlot(_ slot: UInt8) {
+        status[1] = (status[1] & 0x0f) | ((slot & 0x0f) << 4)
+        status[3] = (status[3] & 0xc3) | ((slot >> 4) << 2)
+    }
+    var holdFirstChannelReply = false
+    var holdFirstGroupNameReply = false
+    private(set) var heldChannelReply: Data?
+    private(set) var heldGroupNameReply: Data?
+    private(set) var channelReads: [Int] = []
+    private var frequencyMode: FrequencyMode = .off
+    private var previousFrequencyMode: FrequencyMode?
+    private(set) var frequencyModeWrites: [FrequencyMode] = []
+
     private(set) var regionNames = ["Group One", "Group Two"]
     private var startup = Data()
     private(set) var startupWriteCount = 0
@@ -54,7 +68,7 @@ private final class RadioLinkFixture: BLEConnection {
         guard let command = BasicCommand(rawValue: request.command) else { return }
         let response: Data
         switch command {
-        case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, 2, 0])
+        case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, memorySlotCount, 0])
         case .readSettings: response = Data([0]) + settingsBody
         case .writeSettings:
             guard request.body.count == settingsBody.count else { throw ProtocolError.invalidReply }
@@ -63,6 +77,7 @@ private final class RadioLinkFixture: BLEConnection {
         case .getHTStatus: response = Data([0]) + status
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
+            channelReads.append(slot)
             let channel = mismatchedChannelID.map { Channel.empty(channelID: $0) }
                 ?? channelRecords[slot] ?? .empty(channelID: slot)
             response = Data([0]) + ProtocolEncoder.encodeChannel(channel)
@@ -86,6 +101,20 @@ private final class RadioLinkFixture: BLEConnection {
             let nameBytes = request.body.suffix(10)
             regionNames[target] = try ProtocolDecoder.decodeRegionName(Data(nameBytes))
             response = Data([0])
+        case .freqModeSetPar:
+            guard let mode = try ProtocolDecoder.decodeFrequencyModeStatus(request.body).mode else { return }
+            frequencyModeWrites.append(mode)
+            previousFrequencyMode = frequencyMode
+            frequencyMode = mode
+            return
+        case .freqModeGetStatus:
+            let mode = previousFrequencyMode ?? frequencyMode
+            previousFrequencyMode = nil
+            var body = ProtocolEncoder.encodeFreqModeSetPar(
+                rxFreqHzX: 146_520_000, txFreqHzX: 146_520_000, mode: mode
+            )
+            if mode == .scanUp || mode == .scanDown { body[13] = 0x40 }
+            response = Data([0]) + body
         case .getMSG: response = Data([0]) + startup
         case .setMSG:
             startupWriteCount += 1
@@ -103,7 +132,25 @@ private final class RadioLinkFixture: BLEConnection {
         }
         let reply = ProtocolEncoder.encodeMessage(commandGroup: .basic, command: request.command,
                                                   isReply: true, body: response)
-        delegate?.connection(self, didReceiveData: reply)
+        if command == .readRFCh, holdFirstChannelReply {
+            holdFirstChannelReply = false
+            heldChannelReply = reply
+        } else if command == .readRegionName, holdFirstGroupNameReply {
+            holdFirstGroupNameReply = false
+            heldGroupNameReply = reply
+        } else {
+            delegate?.connection(self, didReceiveData: reply)
+        }
+    }
+
+    func releaseHeldChannelReply() {
+        if let reply = heldChannelReply { delegate?.connection(self, didReceiveData: reply) }
+        heldChannelReply = nil
+    }
+
+    func releaseHeldGroupNameReply() {
+        if let reply = heldGroupNameReply { delegate?.connection(self, didReceiveData: reply) }
+        heldGroupNameReply = nil
     }
 }
 
@@ -403,6 +450,65 @@ final class SimulatorReconnectTests: XCTestCase {
             XCTAssertTrue(high.txAtMaxPower)
             XCTAssertFalse(high.txAtMedPower)
         }
+    }
+
+    func testChannelSyncReturnsWithGroupNamesStillPending() async throws {
+        let (manager, link, id) = makeFixture()
+        link.memorySlotCount = 30
+        link.selectMemorySlot(29)
+        link.holdFirstChannelReply = true
+        link.holdFirstGroupNameReply = true
+        defer {
+            link.releaseHeldChannelReply()
+            link.releaseHeldGroupNameReply()
+            manager.disconnect()
+        }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected && link.heldChannelReply != nil }
+        let radio = try XCTUnwrap(manager.radioController)
+        var finished = false
+        let visibleSync = Task {
+            _ = try await radio.hydrateChannels(refreshRegionNames: false)
+            finished = true
+        }
+        defer { visibleSync.cancel() }
+        await Task.yield()
+        let startedAt = ContinuousClock.now
+        link.releaseHeldChannelReply()
+        try await waitUntil { finished && link.heldGroupNameReply != nil }
+        print("iOS command fixture: 30 memory slots and two VFOs visible in \(ContinuousClock.now - startedAt) with group metadata still pending.")
+        XCTAssertEqual(link.channelReads.first, 29)
+        XCTAssertEqual(link.channelReads.count, 32)
+        XCTAssertEqual(radio.channelsForCurrentRegion.filter { $0.channelID < 250 }.map(\.channelID), Array(0..<30))
+        XCTAssertEqual(radio.regionNames, ["Group 1", "Group 2"])
+        link.releaseHeldGroupNameReply()
+        try await visibleSync.value
+        try await waitUntil { radio.regionNames == ["Group One", "Group Two"] }
+    }
+
+    func testScanUpAndDownIgnoreDelayedStartStatusFromTheCommandPeer() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        let cases: [(FrequencyMode, FrequencyMode)] = [(.scanUp, .off), (.scanDown, .scanUp)]
+        for (mode, previous) in cases {
+            let sentAt = ContinuousClock.now
+            var start = NativeScanStart(mode: mode, sentAt: sentAt)
+            try await radio.setFrequencyScan(frequencyMHz: 146.52, mode: mode, step: .twelvePointFiveKHz, rxSubAudio: nil, txSubAudio: nil)
+            let stale = try await radio.getFrequencyScanStatus()
+            XCTAssertEqual(stale.mode, previous)
+            XCTAssertEqual(start.observe(stale, at: sentAt + .milliseconds(100)), .awaitingConfirmation,
+                           "Mode \(mode) must stay on Scanning while the peer applies the command.")
+            let active = try await radio.getFrequencyScanStatus()
+            XCTAssertTrue(active.isSeeking)
+            XCTAssertEqual(start.observe(active, at: sentAt + .milliseconds(200)), .active)
+            XCTAssertEqual(start.observe(stale, at: sentAt + .milliseconds(1000)), .ended)
+
+            var neverStarted = NativeScanStart(mode: mode, sentAt: sentAt)
+            XCTAssertEqual(neverStarted.observe(stale, at: sentAt + .seconds(1)), .unconfirmed)
+        }
+        XCTAssertEqual(link.frequencyModeWrites, [.scanUp, .scanDown])
+        await radio.disconnect()
     }
 
     func testChannelReadRejectsReplyForAnotherSlot() async throws {

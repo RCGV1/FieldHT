@@ -6,8 +6,8 @@ public class RadioController: ObservableObject {
     private enum ChannelHydrationDecision {
         case suspended
         case waitForRegionSwitch
-        case waitForExisting(Task<[String], Error>, canJoin: Bool)
-        case started(UUID, Task<[String], Error>)
+        case waitForExisting(Task<Void, Error>, canJoin: Bool)
+        case started(UUID, Task<Void, Error>)
     }
 
     private let connection: CommandConnection
@@ -20,7 +20,7 @@ public class RadioController: ObservableObject {
     @Published public private(set) var isPerformingMaintenance = false
     private var channels: [Int: [Int: Channel]] = [:] // regionID -> channelID -> Channel
     private var backgroundHydrationTask: Task<Void, Never>?
-    private var channelHydrationTask: (id: UUID, regionID: Int, refreshRegionNames: Bool, task: Task<[String], Error>)?
+    private var channelHydrationTask: (id: UUID, regionID: Int, task: Task<Void, Error>)?
     private let channelHydrationLock = NSLock()
     private var regionSwitchInProgress = false
     private var channelHydrationSuspended = false
@@ -154,7 +154,7 @@ public class RadioController: ObservableObject {
 
             let activeHydration = withChannelHydrationLock {
                 if regionSwitchInProgress {
-                    return (isSwitching: true, task: nil as Task<[String], Error>?)
+                    return (isSwitching: true, task: nil as Task<Void, Error>?)
                 }
 
                 regionSwitchInProgress = true
@@ -389,6 +389,19 @@ public class RadioController: ObservableObject {
         refreshRegionNames: Bool = true,
         preserveLiveStatus: Bool? = nil
     ) async throws -> [String] {
+        try await hydrateChannelRecords(
+            deviceInfo: deviceInfo, status: status, regionID: regionID, preserveLiveStatus: preserveLiveStatus
+        )
+        var names = await MainActor.run { self.regionNames }
+        if refreshRegionNames {
+            names = try await refreshMemoryGroupNames(count: (deviceInfo ?? self.deviceInfo).regionCount)
+        }
+        return names
+    }
+
+    private func hydrateChannelRecords(
+        deviceInfo: DeviceInfo?, status: Status?, regionID: Int?, preserveLiveStatus: Bool?
+    ) async throws {
         while true {
             try Task.checkCancellation()
 
@@ -408,8 +421,7 @@ public class RadioController: ObservableObject {
                 }
 
                 if let existingHydration = channelHydrationTask {
-                    let canJoinExisting = existingHydration.regionID == currentRegion &&
-                        (existingHydration.refreshRegionNames || !refreshRegionNames)
+                    let canJoinExisting = existingHydration.regionID == currentRegion
                     return ChannelHydrationDecision.waitForExisting(existingHydration.task, canJoin: canJoinExisting)
                 }
 
@@ -419,14 +431,12 @@ public class RadioController: ObservableObject {
                         deviceInfo: activeDeviceInfo,
                         status: activeStatus,
                         regionID: currentRegion,
-                        refreshRegionNames: refreshRegionNames,
                         preserveLiveStatus: shouldPreserveLiveStatus
                     )
                 }
                 channelHydrationTask = (
                     id: taskID,
                     regionID: currentRegion,
-                    refreshRegionNames: refreshRegionNames,
                     task: task
                 )
                 return ChannelHydrationDecision.started(taskID, task)
@@ -440,16 +450,19 @@ public class RadioController: ObservableObject {
                 continue
             case .waitForExisting(let existingTask, let canJoinExisting):
                 if canJoinExisting {
-                    return try await existingTask.value
+                    try await existingTask.value
+                    try Task.checkCancellation()
+                    return
                 }
 
                 _ = try? await existingTask.value
                 continue
             case .started(let taskID, let task):
                 do {
-                    let regionNames = try await task.value
+                    try await task.value
                     clearChannelHydrationTask(id: taskID)
-                    return regionNames
+                    try Task.checkCancellation()
+                    return
                 } catch {
                     clearChannelHydrationTask(id: taskID)
                     throw error
@@ -462,9 +475,8 @@ public class RadioController: ObservableObject {
         deviceInfo activeDeviceInfo: DeviceInfo,
         status activeStatus: Status,
         regionID currentRegion: Int,
-        refreshRegionNames: Bool,
         preserveLiveStatus: Bool
-    ) async throws -> [String] {
+    ) async throws {
         let publishStatus = preserveLiveStatus ? nil : activeStatus
         var regionDict = channels[currentRegion] ?? [:]
         let startedAt = Date()
@@ -474,16 +486,22 @@ public class RadioController: ObservableObject {
         
         // Load region memory slots
         let maxChannelsToLoad = min(30, activeDeviceInfo.channelCount)
-        for i in 0..<maxChannelsToLoad {
+        let selectedSlots = await MainActor.run {
+            [activeStatus.currChID, self.state?.settings.channelA, self.state?.settings.channelB].compactMap { $0 }
+        }
+        var seen = Set<Int>()
+        let slots = (selectedSlots + Array(0..<maxChannelsToLoad))
+            .filter { (0..<maxChannelsToLoad).contains($0) && seen.insert($0).inserted }
+        for (index, slot) in slots.enumerated() {
             try Task.checkCancellation()
 
             do {
-                let channel = try await readChannelForHydration(i)
+                let channel = try await readChannelForHydration(slot)
                 regionDict[channel.channelID] = channel
                 channels[currentRegion] = regionDict
                 loadedCount += 1
 
-                if loadedCount == 1 || loadedCount % channelHydrationBatchSize == 0 || i == maxChannelsToLoad - 1 {
+                if loadedCount == 1 || loadedCount % channelHydrationBatchSize == 0 || index == slots.count - 1 {
                     await publishHydratedState(status: publishStatus)
                 }
             } catch {
@@ -492,11 +510,11 @@ public class RadioController: ObservableObject {
                 }
 
                 lastError = error
-                failedChannelIDs.append(i)
-                print("RadioController: failed to hydrate channel \(i): \(error)")
+                failedChannelIDs.append(slot)
+                print("RadioController: failed to hydrate channel \(slot): \(error)")
             }
 
-            if i < maxChannelsToLoad - 1 {
+            if index + 1 < slots.count {
                 try await Task.sleep(nanoseconds: channelHydrationPacingNanoseconds)
             }
         }
@@ -528,39 +546,36 @@ public class RadioController: ObservableObject {
         channels[currentRegion] = regionDict
         await publishHydratedState(status: publishStatus)
         
-        // Load regions names
-        var regionNames = await MainActor.run {
-            self.state?.regionNames ?? Self.placeholderRegionNames(regionCount: activeDeviceInfo.regionCount)
-        }
-        if refreshRegionNames && activeDeviceInfo.regionCount > 0 {
-            var loadedRegionNames: [String] = []
-            for i in 0..<activeDeviceInfo.regionCount {
-                try Task.checkCancellation()
-
-                do {
-                    let name = try await connection.getRegionName(i)
-                    loadedRegionNames.append(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Group \(i + 1)" : name)
-                } catch {
-                    loadedRegionNames.append("Group \(i + 1)")
-                }
-
-                try await Task.sleep(nanoseconds: 80_000_000)
-            }
-
-            if !loadedRegionNames.isEmpty {
-                regionNames = loadedRegionNames
-            }
-        }
-
-        if refreshRegionNames {
-            await publishHydratedState(status: publishStatus, regionNames: regionNames)
-        }
-
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000.0)
         let failureSummary = failedChannelIDs.isEmpty ? "none" : failedChannelIDs.map(String.init).joined(separator: ",")
         print("RadioController: hydrated \(loadedCount) channels for region \(currentRegion) in \(elapsedMs)ms; failed=\(failureSummary)")
-        
-        return regionNames
+    }
+
+    private func refreshMemoryGroupNames(count: Int) async throws -> [String] {
+        let original = await MainActor.run { self.regionNames }
+        var names = original
+        let limit = min(count, original.count)
+        for index in 0..<limit {
+            try Task.checkCancellation()
+            if let name = try? await connection.getRegionName(index).trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                names[index] = name
+            }
+            if index + 1 < limit {
+                try await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+        try Task.checkCancellation()
+        let refreshed = names
+        return try await MainActor.run {
+            try Task.checkCancellation()
+            guard var state = self.state else { throw RadioError.stateNotInitialized }
+            for index in 0..<min(limit, state.regionNames.count) where state.regionNames[index] == original[index] {
+                state.regionNames[index] = refreshed[index]
+            }
+            self.state = state
+            return state.regionNames
+        }
     }
 
     private func startBackgroundHydration(deviceInfo: DeviceInfo, status: Status) {

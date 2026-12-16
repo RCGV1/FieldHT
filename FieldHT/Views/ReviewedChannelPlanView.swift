@@ -8,7 +8,6 @@ struct ChannelPlanReview: Identifiable {
     let groupName: String
     let slots: [Channel]
     let ranges: DeviceFrequencyRanges?
-    let attribution: String?
 }
 
 struct ReviewedChannelPlanView: View {
@@ -101,11 +100,6 @@ struct ReviewedChannelPlanView: View {
                     ForEach(Array(review.plan.notes.enumerated()), id: \.offset) { _, note in
                         Text(note)
                     }
-                }
-            }
-            if let attribution = review.attribution {
-                Section {
-                    Link(attribution, destination: ChirpChannelImporter.repeaterBookURL)
                 }
             }
         }

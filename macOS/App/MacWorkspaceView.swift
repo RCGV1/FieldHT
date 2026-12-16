@@ -237,7 +237,7 @@ struct MacChannelTableView: View {
                     if session.loadingChannels { ProgressView().controlSize(.small) }
                     Button("Bulk Channels…", systemImage: "square.stack") { showBulk = true }
                         .disabled(session.loadingChannels || session.performingCommand || session.audio.enabled || session.audio.preparing)
-                    Button("Refresh Channels", systemImage: "arrow.clockwise") { session.refreshChannels() }
+                    Button("Refresh Channels", systemImage: "arrow.clockwise") { session.refreshChannels(refreshGroupNames: true) }
                         .disabled(session.loadingChannels || session.audio.enabled)
                     Button(session.settings?.scan == true ? "Stop Scan" : "Start Scan") {
                         Task { await session.setScanning(session.settings?.scan != true) }
