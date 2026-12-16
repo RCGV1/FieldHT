@@ -11,6 +11,7 @@ import SwiftUI
 struct NotConnectedView: View {
     @EnvironmentObject private var radioManager: RadioManager
     var openSatellitePlanner: (() -> Void)? = nil
+    var openConnect: (() -> Void)? = nil
 
     private struct Feature: Identifiable {
         let id = UUID()
@@ -45,9 +46,15 @@ struct NotConnectedView: View {
         ScrollView {
             VStack(spacing: 28) {
                 heroSection
-                if let openSatellitePlanner {
-                    Button("Plan Satellite Passes", systemImage: "satellite", action: openSatellitePlanner)
-                        .buttonStyle(.bordered)
+                VStack(spacing: 10) {
+                    if let openConnect {
+                        Button("Open Connect", systemImage: "antenna.radiowaves.left.and.right", action: openConnect)
+                            .buttonStyle(.borderedProminent)
+                    }
+                    if let openSatellitePlanner {
+                        Button("Plan Satellite Passes", systemImage: "satellite", action: openSatellitePlanner)
+                            .buttonStyle(.bordered)
+                    }
                 }
                 if radioManager.isConnecting || radioManager.isAutoReconnecting {
                     VStack(spacing: 12) {
@@ -68,7 +75,7 @@ struct NotConnectedView: View {
                         .foregroundStyle(.secondary)
                 }
                 featuresGrid
-                connectHint
+                if openConnect == nil { connectHint }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 28)

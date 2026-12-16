@@ -13,6 +13,7 @@ struct RadioControlView: View {
     @State private var localSquelchLevel: Int = 0
     @State private var showingSatellitePlanner = false
     @StateObject private var viewModel = ChannelViewModel()
+    var openConnect: (() -> Void)? = nil
 
 
 
@@ -361,7 +362,7 @@ struct RadioControlView: View {
                     .ignoresSafeArea()
                 )
             } else {
-                NotConnectedView(openSatellitePlanner: { showingSatellitePlanner = true })
+                NotConnectedView(openSatellitePlanner: { showingSatellitePlanner = true }, openConnect: openConnect)
             }
         }
         .navigationTitle("Radio Control")

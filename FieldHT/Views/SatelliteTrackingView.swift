@@ -12,6 +12,7 @@ struct SatelliteTrackingView: View {
     @State private var isMapExpanded = false
     @State private var showingSearch = false
     @State private var showingFrequencyPlans = false
+    @FocusState private var editingFrequency: String?
     @State private var showingRetuneOptions = false
     @State private var libraryShelf: LibraryShelf = .ready
 
@@ -50,28 +51,6 @@ struct SatelliteTrackingView: View {
         }
     }
 
-    private enum StatusStyle {
-        case idle
-        case upcoming
-        case live
-
-        var symbol: String {
-            switch self {
-            case .idle: return "satellite"
-            case .upcoming: return "clock.badge"
-            case .live: return "dot.radiowaves.left.and.right"
-            }
-        }
-
-        var tint: Color {
-            switch self {
-            case .idle: return Color(red: 0.31, green: 0.72, blue: 0.92)
-            case .upcoming: return Color(red: 0.96, green: 0.68, blue: 0.20)
-            case .live: return Color(red: 0.38, green: 0.95, blue: 0.63)
-            }
-        }
-    }
-
     private var selectedCoordinate: CLLocationCoordinate2D? {
         guard let first = vm.selectedPositions.first else { return nil }
         return CLLocationCoordinate2D(latitude: first.latDeg, longitude: first.lonDeg)
@@ -106,33 +85,11 @@ struct SatelliteTrackingView: View {
         pathCoordinates.last
     }
 
-    private var selectedSatelliteRow: SatelliteTrackingViewModel.SatelliteRow? {
-        guard let satId = vm.selectedSatelliteId else { return nil }
-        let pools = [
-            vm.favoriteSatellites,
-            vm.nowSoonSatellites,
-            vm.discoverSatellites
-        ]
-
-        for pool in pools {
-            if let row = pool.first(where: { $0.id == satId }) {
-                return row
-            }
-        }
-
-        return nil
-    }
-
     private var featuredSatellite: SatelliteTrackingViewModel.SatelliteRow? {
         let now = Int(Date().timeIntervalSince1970)
         return vm.nowSoonSatellites.first { satellite in
             satellite.passes?.contains { $0.endUTC > now } == true
         }
-    }
-
-    private var selectedPass: SatelliteTrackingViewModel.Pass? {
-        let now = Int(Date().timeIntervalSince1970)
-        return selectedSatelliteRow?.passes?.first { $0.endUTC > now }
     }
 
     private var visibleRows: [SatelliteTrackingViewModel.SatelliteRow] {
@@ -146,25 +103,6 @@ struct SatelliteTrackingView: View {
         }
     }
 
-    private var missionStatus: (title: String, subtitle: String, style: StatusStyle) {
-        guard vm.selectedSatelliteId != nil else {
-            return ("Pick a satellite", "Start with a pass that is live now or browse the catalog.", .idle)
-        }
-
-        if vm.isTracking {
-            if let el = vm.selectedElevation, el > 0 {
-                return ("Above horizon", vm.trackingCountdownText() ?? "Tracking pass", .live)
-            }
-            return ("Tracking", vm.trackingCountdownText() ?? "Waiting for a position update", .upcoming)
-        }
-
-        if let countdown = vm.trackingCountdownText() {
-            return ("Upcoming pass", countdown, .upcoming)
-        }
-
-        return ("Selected", "Start tracking to see live position and Doppler estimates.", .idle)
-    }
-
     private var footprintRadiusMeters: CLLocationDistance? {
         guard let altitudeKm = vm.selectedAltitudeKm, altitudeKm.isFinite, altitudeKm > 0 else { return nil }
         let earthRadius = 6_371_000.0
@@ -172,9 +110,6 @@ struct SatelliteTrackingView: View {
         return earthRadius * acos(earthRadius / (earthRadius + altitudeKm * 1_000))
     }
 
-    private let panelStroke = Color.primary.opacity(0.08)
-    private let primaryText = Color.primary
-    private let secondaryText = Color.secondary
     private let accentOrange = Color.orange
     private let accentCyan = Color.accentColor
 
@@ -241,14 +176,15 @@ struct SatelliteTrackingView: View {
 
                     if vm.selectedSatelliteId != nil {
                         radioPlanPanel
-                        orbitPanel
+                        if selectedCoordinate != nil { orbitPanel }
                     }
 
-                    missionBrowserPanel
+                    if hasLocation { missionBrowserPanel }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: vm.selectedSatelliteId) {
                 scroll.scrollTo("satellite-tracking-summary", anchor: .top)
             }
@@ -257,6 +193,12 @@ struct SatelliteTrackingView: View {
         .navigationTitle("Satellites")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if editingFrequency != nil {
+                    Spacer()
+                    Button("Done") { editingFrequency = nil }
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     showingSearch = true
@@ -339,61 +281,39 @@ struct SatelliteTrackingView: View {
             vm.scheduleFreqModeParameterSync(radioManager: radioManager)
         }
         .sensoryFeedback(.selection, trigger: vm.selectedSatelliteId)
-        .sensoryFeedback(.success, trigger: vm.isTracking)
+        .sensoryFeedback(.selection, trigger: vm.isTracking)
     }
 
+    @ViewBuilder
     private var trackingDeck: some View {
-        SatellitePanel(
-            title: vm.selectedSatelliteName ?? "Pass Planner",
-            subtitle: vm.selectedSatelliteId == nil ? nil : selectedSubtitleText,
-            accessory: {
-                if vm.selectedSatelliteId != nil {
-                    statusBadge(
-                        title: missionStatus.title,
-                        symbol: missionStatus.style.symbol,
-                        tint: missionStatus.style.tint
-                    )
+        if let id = vm.selectedSatelliteId {
+            let name = vm.selectedSatelliteName ?? "NORAD \(id)"
+            SatellitePanel(title: name, accessory: {
+                favoriteToggle(id: id, name: name)
+            }) {
+                if let detail = vm.selectedSatelliteDetailText, !detail.isEmpty {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-            }
-        ) {
-            VStack(alignment: .leading, spacing: 14) {
-                if let banner = statusBannerText {
-                    infoStrip(title: banner.title, detail: banner.detail, symbol: banner.symbol, tint: banner.tint)
-                    if !vm.isLocationAuthorized, let url = URL(string: UIApplication.openSettingsURLString) {
-                        Button("Location Settings") { openURL(url) }
-                            .buttonStyle(.bordered)
-                    }
+                if let error = vm.errorMessage, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
                 }
-
-                if vm.selectedSatelliteId == nil {
-                    if let featuredSatellite {
-                        Button {
-                            vm.selectSatellite(featuredSatellite.id, name: featuredSatellite.name)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Label("Preview \(featuredSatellite.name)", systemImage: "scope")
-                                    .font(.headline)
-                                Text(shortSummary(for: featuredSatellite))
-                                    .font(.subheadline)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        showingSearch = true
-                    } label: {
-                        Label("Browse Satellites", systemImage: "magnifyingglass")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
+                if hasLocation {
+                    passSummary
                 } else {
+                    locationPrompt
+                }
+                if vm.isTracking {
+                    observation
+                }
+                if vm.isTracking || hasLocation {
                     Button {
                         if vm.isTracking {
                             vm.stopTracking()
                         } else {
+                            pendingRecenterSatId = id
                             vm.startTrackingSelected()
                         }
                     } label: {
@@ -404,27 +324,148 @@ struct SatelliteTrackingView: View {
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .tint(vm.isTracking ? .red : .accentColor)
-                    .disabled(!vm.isTracking && vm.observerLocation == nil)
-                    if let passCardText = selectedPassCardText {
-                        infoStrip(
-                            title: passCardText.title,
-                            detail: passCardText.detail,
-                            symbol: passCardText.symbol,
-                            tint: passCardText.tint
-                        )
+                }
+            }
+        } else {
+            SatellitePanel(title: "Plan a Pass") {
+                if let featuredSatellite, hasLocation {
+                    Button {
+                        vm.selectSatellite(featuredSatellite.id, name: featuredSatellite.name)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(featuredSatellite.name)
+                                .font(.headline)
+                            Text(shortSummary(for: featuredSatellite))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .buttonStyle(.bordered)
+                } else {
+                    Text("Choose a satellite to preview its frequencies and plan when to listen.")
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    showingSearch = true
+                } label: {
+                    Label("Browse Satellites", systemImage: "magnifyingglass")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
 
-                    metricsGrid
+                if !hasLocation {
+                    Button {
+                        vm.selectSatellite(25544, name: "ISS")
+                    } label: {
+                        Label("Preview the ISS", systemImage: "globe.americas")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    Divider()
+                    locationPrompt
+                }
+            }
+        }
+    }
 
-                    if let source = vm.trackingSourceText() {
-                        Text(source)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+    private var hasLocation: Bool {
+        vm.isLocationAuthorized && vm.observerLocation != nil
+    }
+
+    private var locationPrompt: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if vm.isLocationAuthorized {
+                ProgressView()
+                Text("Waiting for your location to calculate local passes…")
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "location.slash")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Location needed for tracking")
+                        .font(.headline)
+                    Text("Allow location access to see pass times and antenna bearings.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Button("Open Location Settings") { openURL(url) }
+                            .frame(minHeight: 44)
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var passSummary: some View {
+        if let pass = vm.selectedPasses.first {
+            SatellitePassTimeline(pass: pass)
+        } else if vm.isLoadingPasses {
+            HStack {
+                ProgressView()
+                Text("Calculating passes…")
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        } else if let message = vm.passStatusMessage, !message.isEmpty {
+            Label(message, systemImage: "info.circle")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        } else if !vm.isTracking {
+            Label("No pass time available", systemImage: "clock")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var observation: some View {
+        if let azimuth = vm.selectedAzimuth, let elevation = vm.selectedElevation {
+            Divider()
+            Label(elevation >= 0 ? "Above the horizon" : "Below the horizon",
+                  systemImage: elevation >= 0 ? "arrow.up.right" : "arrow.down.right")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(elevation >= 0 ? Color.accentColor : Color.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 240 : 128))],
+                      alignment: .leading, spacing: 12) {
+                metric(title: "Azimuth", value: String(format: "%.0f°", azimuth))
+                metric(title: "Elevation", value: String(format: "%.0f°", elevation))
+                if let range = vm.selectedRangeKm {
+                    metric(title: "Range", value: String(format: "%.0f km", range))
+                }
+                if !vm.isLoadingFrequencies, selectedPlan?.rxMHz != nil, let shift = vm.dopplerRxShiftHz {
+                    metric(title: "RX Doppler", value: String(format: "%+d Hz", shift))
+                }
+            }
+            if vm.trackingSource == .offlineStaleTLE {
+                Label("Orbit data may be out of date.", systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+            } else {
+                Text("Using cached orbit data.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } else if hasLocation {
+            Label("Waiting for orbit data. Bearings and Doppler corrections are unavailable.",
+                  systemImage: "clock")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func metric(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title2.monospacedDigit().weight(.semibold))
+                .contentTransition(.numericText())
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var orbitPanel: some View {
@@ -450,432 +491,319 @@ struct SatelliteTrackingView: View {
         }
     }
 
+    private var selectedPlan: SatFrequencyOption? {
+        vm.selectableFrequencyOptions.first { $0.id == vm.selectedFrequencyOptionId }
+    }
+
     private var radioPlanPanel: some View {
-        SatellitePanel(
-            title: "Frequencies",
-            subtitle: radioManager.isConnected ? nil : "Connect a radio to apply Doppler corrections."
-        ) {
-            VStack(alignment: .leading, spacing: 14) {
-                Button {
-                    showingFrequencyPlans = true
-                } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Frequency Plan")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(secondaryText)
-
-                            Text(selectedFrequencyPlanTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(primaryText)
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if vm.isLoadingFrequencies {
-                            ProgressView()
-                                .tint(accentOrange)
-                        } else {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.footnote.weight(.bold))
-                                .foregroundStyle(secondaryText)
-                                .padding(.top, 4)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .sheet(isPresented: $showingFrequencyPlans) {
-                    NavigationStack {
-                        List {
-                            ForEach(vm.selectableFrequencyOptions) { option in
-                                Button {
-                                    vm.selectedFrequencyOptionId = option.id
-                                    showingFrequencyPlans = false
-                                } label: {
-                                    HStack(alignment: .top, spacing: 12) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(option.title)
-                                                .foregroundStyle(.primary)
-                                            if let rx = option.rxMHz, let tx = option.txMHz {
-                                                Text(String(format: "RX %.5f  TX %.5f", rx, tx))
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            } else if let rx = option.rxMHz {
-                                                Text(String(format: "RX %.5f", rx))
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            } else if let tx = option.txMHz {
-                                                Text(String(format: "TX %.5f", tx))
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                        Spacer()
-                                        if vm.selectedFrequencyOptionId == option.id {
-                                            Image(systemName: "checkmark")
-                                                .foregroundStyle(accentOrange)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .navigationTitle("Frequency Plans")
-                        .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("Done") {
-                                    showingFrequencyPlans = false
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ViewThatFits {
-                    HStack(spacing: 12) {
-                        frequencyMetric(title: "Downlink (RX)", nominal: vm.nominalRxMHz, live: vm.dopplerRxMHz, tint: accentCyan)
-                        frequencyMetric(title: "Uplink (TX)", nominal: vm.nominalTxMHz, live: vm.dopplerTxMHz, tint: accentOrange)
-                    }
-
-                    VStack(spacing: 12) {
-                        frequencyMetric(title: "Downlink (RX)", nominal: vm.nominalRxMHz, live: vm.dopplerRxMHz, tint: accentCyan)
-                        frequencyMetric(title: "Uplink (TX)", nominal: vm.nominalTxMHz, live: vm.dopplerTxMHz, tint: accentOrange)
-                    }
-                }
-
-                if vm.selectedFrequencyOptionId == "custom" {
-                    ViewThatFits {
-                        HStack(spacing: 12) {
-                            customFrequencyField(title: "RX", value: $vm.nominalRxMHz)
-                            customFrequencyField(title: "TX", value: $vm.nominalTxMHz)
-                        }
-
-                        VStack(spacing: 12) {
-                            customFrequencyField(title: "RX", value: $vm.nominalRxMHz)
-                            customFrequencyField(title: "TX", value: $vm.nominalTxMHz)
-                        }
-                    }
-                }
-
-                Toggle("Automatically Retune Radio", isOn: Binding(
-                    get: { vm.autoApplyEnabled },
-                    set: { vm.setAutoApplyEnabled($0, radioManager: radioManager) }
-                ))
-                .accessibilityHint("Applies Doppler corrections while tracking with a connected radio.")
-
-                Button("Apply Frequencies to Radio", systemImage: "antenna.radiowaves.left.and.right") {
-                    let channel: ChannelType = radioManager.activeChannel == .off ? .a : radioManager.activeChannel
-                    vm.applyDopplerToRadio(channel, radioManager: radioManager)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!radioManager.isConnected || !vm.isTracking || vm.dopplerRxMHz == nil
-                          || radioManager.isBusy || radioManager.isTransmitting)
-
-                DisclosureGroup("Retune Settings", isExpanded: $showingRetuneOptions) {
-                    Picker("Retune Threshold", selection: $vm.autoApplyMinDeltaHz) {
-                        Text("Any Change").tag(0.0)
-                        Text("500 Hz").tag(500.0)
-                        Text("1 kHz").tag(1_000.0)
-                        Text("2 kHz").tag(2_000.0)
-                    }
-                    Toggle("Hold While Receiving", isOn: $vm.holdRetuningWhileReceiving)
-                }
-
+        SatellitePanel(title: "Frequencies", accessory: {
+            if vm.isLoadingFrequencies {
+                ProgressView().accessibilityLabel("Loading frequency plans")
+            } else {
+                Button("Choose Plan") { showingFrequencyPlans = true }
+                    .frame(minHeight: 44)
+            }
+        }) {
+            if vm.isLoadingFrequencies {
+                Text("Loading frequency plans…")
+                    .foregroundStyle(.secondary)
+            } else {
                 if let message = vm.frequencyErrorMessage, !message.isEmpty {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(secondaryText)
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
                 }
-
-                if vm.hasMoreFrequencyOptions {
-                    Button {
-                        withAnimation(.snappy(duration: 0.28)) {
-                            vm.showAllFrequencyOptions.toggle()
-                        }
-                    } label: {
-                        Label(
-                            vm.showAllFrequencyOptions ? "Show fewer plans" : "Show more plans",
-                            systemImage: vm.showAllFrequencyOptions ? "chevron.up" : "chevron.down"
-                        )
-                        .font(.footnote.weight(.semibold))
+                if vm.selectedFrequencyOptionId == "custom" {
+                    customFrequencyField(title: "RX", value: $vm.nominalRxMHz)
+                    customFrequencyField(title: "TX", value: $vm.nominalTxMHz)
+                } else if let plan = selectedPlan {
+                    Text(plan.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+                if vm.selectedFrequencyOptionId != "custom" || vm.isTracking {
+                    if selectedPlan?.rxMHz == nil {
+                        Text("No downlink listed")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        frequencyRow(isReceive: true, nominal: vm.nominalRxMHz, live: vm.dopplerRxMHz)
                     }
-                    .tint(primaryText)
+                    Divider()
+                    if selectedPlan?.txMHz == nil {
+                        Text("No uplink listed")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        frequencyRow(isReceive: false, nominal: vm.nominalTxMHz, live: vm.dopplerTxMHz)
+                    }
                 }
             }
+            Divider()
+            radioControls
+        }
+        .sheet(isPresented: $showingFrequencyPlans) {
+            NavigationStack {
+                List(vm.selectableFrequencyOptions) { option in
+                    Button {
+                        vm.selectedFrequencyOptionId = option.id
+                        showingFrequencyPlans = false
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(option.title)
+                                    .foregroundStyle(.primary)
+                                if option.isCustom {
+                                    Text("Enter RX and TX frequencies in MHz.")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        if let rx = option.rxMHz {
+                                            Text(String(format: "RX  %.5f MHz", rx))
+                                        } else {
+                                            Text("No downlink listed")
+                                        }
+                                        if let tx = option.txMHz {
+                                            Text(String(format: "TX  %.5f MHz", tx))
+                                        } else {
+                                            Text("No uplink listed")
+                                        }
+                                    }
+                                    .foregroundStyle(.secondary)
+                                    .font(.subheadline.monospacedDigit())
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            if vm.selectedFrequencyOptionId == option.id {
+                                Image(systemName: "checkmark")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                        .multilineTextAlignment(.leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(vm.selectedFrequencyOptionId == option.id ? .isSelected : [])
+                }
+                .navigationTitle("Frequency Plans")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showingFrequencyPlans = false }
+                    }
+                }
+            }
+        }
+    }
+
+    private func frequencyRow(isReceive: Bool, nominal: Double, live: Double?) -> some View {
+        let label = Label(isReceive ? "Downlink (RX)" : "Uplink (TX)",
+                          systemImage: isReceive ? "arrow.down.left" : "arrow.up.right")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(isReceive ? Color.accentColor : Color.primary)
+        let number = Text(String(format: "%.5f MHz", live ?? nominal))
+            .font(.headline.monospacedDigit())
+            .contentTransition(.numericText())
+
+        return VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    label.fixedSize()
+                    Spacer(minLength: 8)
+                    number.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    label
+                    number
+                }
+            }
+            if let live {
+                Text(String(format: "Nominal %.5f MHz  ·  %+.0f Hz", nominal, (live - nominal) * 1_000_000))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var radioControls: some View {
+        autoRetuneToggle
+        if let status = radioStatus {
+            Label(status, systemImage: "antenna.radiowaves.left.and.right")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        if radioManager.isConnected, vm.isTracking {
+            Button {
+                let channel: ChannelType = radioManager.activeChannel == .off ? .a : radioManager.activeChannel
+                vm.applyDopplerToRadio(channel, radioManager: radioManager)
+            } label: {
+                Text("Apply Frequencies to Radio")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(!vm.canApplyFrequencyPlan || vm.dopplerRxMHz == nil || vm.dopplerTxMHz == nil
+                      || radioManager.isBusy || radioManager.isTransmitting)
+        }
+
+        DisclosureGroup("Retune Settings", isExpanded: $showingRetuneOptions) {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Retune Threshold", selection: $vm.autoApplyMinDeltaHz) {
+                    Text("Any Change").tag(0.0)
+                    Text("500 Hz").tag(500.0)
+                    Text("1 kHz").tag(1_000.0)
+                    Text("2 kHz").tag(2_000.0)
+                }
+                Toggle("Hold While Receiving", isOn: $vm.holdRetuningWhileReceiving)
+            }
+            .padding(.top, 8)
+        }
+    }
+
+    private var autoRetuneToggle: some View {
+        Toggle("Automatically Retune Radio", isOn: Binding(
+            get: { vm.autoApplyEnabled },
+            set: { vm.setAutoApplyEnabled($0, radioManager: radioManager) }
+        ))
+        .disabled(!vm.canApplyFrequencyPlan && !vm.autoApplyEnabled)
+        .accessibilityHint("Applies Doppler corrections while tracking with a connected radio.")
+    }
+
+    private var radioStatus: String? {
+        if vm.isLoadingFrequencies { return nil }
+        if !vm.canApplyFrequencyPlan {
+            return vm.selectedFrequencyOptionId == "custom"
+                ? "Enter valid RX and TX frequencies to retune."
+                : "To retune, choose a complete plan or enter both frequencies in Custom."
+        }
+        if !radioManager.isConnected {
+            return vm.autoApplyEnabled
+                ? "Automatic retuning will resume when connected and tracking."
+                : "Connect a radio to apply Doppler corrections."
+        }
+        if !vm.isTracking { return "Start tracking to apply Doppler corrections." }
+        if radioManager.isTransmitting { return "Retuning paused while transmitting." }
+        if vm.autoApplyEnabled && vm.holdRetuningWhileReceiving && radioManager.isReceiving {
+            return "Automatic retuning paused while receiving."
+        }
+        return nil
+    }
+
+    private func customFrequencyField(title: String, value: Binding<Double>) -> some View {
+        LabeledContent("\(title) (MHz)") {
+            TextField("MHz", value: value, format: .number.precision(.fractionLength(0...5)))
+                .keyboardType(.decimalPad)
+                .focused($editingFrequency, equals: title)
+                .multilineTextAlignment(.trailing)
+                .textFieldStyle(.roundedBorder)
+                .font(.body.monospacedDigit())
+                .accessibilityLabel("\(title) frequency in MHz")
         }
     }
 
     private var missionBrowserPanel: some View {
-        SatellitePanel(
-            title: "Passes and Favorites"
-        ) {
-            VStack(alignment: .leading, spacing: 16) {
-                Picker("Satellite shelf", selection: $libraryShelf) {
-                    ForEach(LibraryShelf.allCases) { shelf in
-                        Text(shelf.title).tag(shelf)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if libraryShelf == .visible {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Minimum elevation")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(secondaryText)
-                            Spacer()
-                            Text("\(Int(vm.minElevationDeg.rounded()))°")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(primaryText)
-                        }
-
-                        Slider(value: $vm.minElevationDeg, in: 0...30, step: 1)
-                            .tint(accentOrange)
-                    }
-                    .padding(14)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-
-                if vm.isLoading {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .tint(accentOrange)
-                        Text("Refreshing visible passes…")
-                            .font(.footnote)
-                            .foregroundStyle(secondaryText)
-                    }
-                }
-
-                if visibleRows.isEmpty {
-                    if !vm.isLoading && !vm.isLoadingPasses {
-                        emptyShelfView(for: libraryShelf)
-                    }
-                } else {
-                    VStack(spacing: 10) {
-                        ForEach(visibleRows) { sat in
-                            satelliteRow(for: sat)
-                        }
-                    }
+        SatellitePanel(title: "Passes and Favorites") {
+            Picker("Show satellites", selection: $libraryShelf) {
+                ForEach(LibraryShelf.allCases) { shelf in
+                    Text(shelf.title).tag(shelf)
                 }
             }
-        }
-    }
+            .pickerStyle(.segmented)
 
-    private var metricsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), spacing: 12) {
-            metricTile(
-                title: "Azimuth",
-                value: vm.selectedAzimuth.map { String(format: "%.0f°", $0) } ?? "—",
-                detail: "Bearing"
-            )
-            metricTile(
-                title: "Elevation",
-                value: vm.selectedElevation.map { String(format: "%.0f°", $0) } ?? "—",
-                detail: "Look angle"
-            )
-            metricTile(
-                title: "Range",
-                value: vm.selectedRangeKm.map { String(format: "%.0f km", $0) } ?? "—",
-                detail: "Slant distance"
-            )
-            metricTile(
-                title: "Doppler",
-                value: vm.dopplerRxShiftHz.map { String(format: "%+d Hz", $0) } ?? "—",
-                detail: "RX shift"
-            )
-        }
-    }
+            if libraryShelf == .visible {
+                LabeledContent("Minimum elevation", value: "\(Int(vm.minElevationDeg.rounded()))°")
+                    .font(.subheadline)
+                Slider(value: $vm.minElevationDeg, in: 0...30, step: 1)
+                    .accessibilityLabel("Minimum elevation")
+                    .accessibilityValue("\(Int(vm.minElevationDeg.rounded())) degrees")
+            }
 
-    private var selectedSubtitleText: String {
-        let detail = vm.selectedSatelliteDetailText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let detail, !detail.isEmpty {
-            return detail
-        }
-        return missionStatus.subtitle
-    }
-
-    private var selectedFrequencyPlanTitle: String {
-        vm.frequencyOptions.first(where: { $0.id == vm.selectedFrequencyOptionId })?.title ?? "Custom"
-    }
-
-    private var selectedPassCardText: (title: String, detail: String, symbol: String, tint: Color)? {
-        guard let pass = selectedPass else { return nil }
-
-        let nowUnix = Int(Date().timeIntervalSince1970)
-        let maxEl = Int(pass.maxEl.rounded())
-        let durationMinutes = max(1, (pass.endUTC - pass.startUTC) / 60)
-        let maxText = timeText(pass.maxUTC)
-
-        if pass.startUTC <= nowUnix && pass.endUTC >= nowUnix {
-            return (
-                title: "In range now",
-                detail: "Peaks at \(maxText) • max \(maxEl)° • about \(durationMinutes) min total",
-                symbol: "dot.radiowaves.left.and.right",
-                tint: Color(red: 0.38, green: 0.95, blue: 0.63)
-            )
-        }
-
-        return (
-            title: "Next pass",
-            detail: "\(dateTimeText(pass.startUTC)) • max \(maxEl)° • around \(durationMinutes) min",
-            symbol: "clock.arrow.circlepath",
-            tint: accentOrange
-        )
-    }
-
-    private var statusBannerText: (title: String, detail: String, symbol: String, tint: Color)? {
-        if let error = vm.errorMessage, !error.isEmpty {
-            return ("Satellite Status", error, "exclamationmark.circle", .orange)
-        }
-
-        if !vm.isLocationAuthorized {
-            return ("Location Needed", "Allow location access to calculate local passes and antenna bearings.", "location.slash", .orange)
-        }
-
-        if vm.observerLocation == nil {
-            return ("Waiting for Location", "Passes will appear after a location fix.", "location", .accentColor)
-        }
-
-        if let msg = vm.passStatusMessage, !msg.isEmpty {
-            return (
-                title: "Pass status",
-                detail: msg,
-                symbol: "info.circle",
-                tint: accentCyan
-            )
-        }
-
-        if vm.isLoadingPasses {
-            return (
-                title: "Computing passes",
-                detail: "Building the next useful windows from your current location.",
-                symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
-                tint: accentCyan
-            )
-        }
-
-        return nil
-    }
-
-    @ViewBuilder
-    private func emptyShelfView(for shelf: LibraryShelf) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(shelf.emptyTitle)
-                .font(.headline)
-                .foregroundStyle(primaryText)
-            Text(shelf.emptyMessage)
-                .font(.subheadline)
-                .foregroundStyle(secondaryText)
-
-            HStack(spacing: 10) {
-                Button {
-                    if shelf == .favorites {
-                        showingSearch = true
-                    } else {
-                        vm.refreshAbove()
-                    }
-                } label: {
-                    Label(
-                        shelf == .favorites ? "Browse satellites" : "Refresh queue",
-                        systemImage: shelf == .favorites ? "magnifyingglass" : "arrow.clockwise"
-                    )
+            if vm.isLoading || vm.isLoadingPasses {
+                HStack {
+                    ProgressView()
+                    Text("Updating passes…")
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(accentOrange)
-
-                if shelf != .favorites {
-                    Button("Browse") {
-                        showingSearch = true
+            } else if visibleRows.isEmpty {
+                Text(libraryShelf.emptyTitle)
+                    .font(.headline)
+                Text(libraryShelf.emptyMessage)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    if libraryShelf != .favorites {
+                        Button("Refresh") { vm.refreshAbove() }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.accentColor)
+                    Button("Browse Satellites") { showingSearch = true }
                 }
+                .buttonStyle(.bordered)
+            }
+
+            ForEach(visibleRows) { sat in
+                Divider()
+                satelliteRow(for: sat)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
-        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private func satelliteRow(for sat: SatelliteTrackingViewModel.SatelliteRow) -> some View {
-        HStack(spacing: 12) {
+        let selected = vm.selectedSatelliteId == sat.id
+        return HStack(spacing: 12) {
             Button {
-                if vm.selectedSatelliteId != sat.id {
-                    vm.stopTracking()
-                    vm.selectSatellite(sat.id, name: sat.name)
-                }
+                if !selected { vm.selectSatellite(sat.id, name: sat.name) }
             } label: {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(sat.name)
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(primaryText)
-                                .lineLimit(1)
-
-                            if vm.selectedSatelliteId == sat.id {
-                                Image(systemName: vm.isTracking ? "dot.radiowaves.left.and.right" : "checkmark.circle.fill")
-                                    .foregroundStyle(vm.isTracking ? accentOrange : accentCyan)
-                            }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(sat.name)
+                            .font(.headline)
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.tint)
                         }
-
-                        Text(shortSummary(for: sat))
-                            .font(.subheadline)
-                            .foregroundStyle(secondaryText)
-                            .multilineTextAlignment(.leading)
-
-                        Text("NORAD \(sat.id)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                     }
-
-                    Spacer()
+                    Text(shortSummary(for: sat))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("NORAD \(sat.id)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
 
-            favoriteToggle(for: sat)
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(vm.selectedSatelliteId == sat.id ? accentOrange.opacity(0.18) : .primary.opacity(0.05))
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(vm.selectedSatelliteId == sat.id ? accentOrange.opacity(0.42) : panelStroke, lineWidth: 1)
+            favoriteToggle(id: sat.id, name: sat.name)
         }
     }
 
     @ViewBuilder
-    private func favoriteToggle(for sat: SatelliteTrackingViewModel.SatelliteRow) -> some View {
-        let isFavorite = vm.favoriteSatelliteIds.contains(sat.id)
-
-        Button {
-            if isFavorite {
-                vm.removeFavorite(sat.id)
-            } else {
-                vm.addFavorite(sat.id, name: sat.name)
+    private func favoriteToggle(id: Int, name: String) -> some View {
+        let favorite = vm.favoriteSatelliteIds.contains(id)
+        if favorite && id == 25544 {
+            Image(systemName: "star.fill")
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Always in Favorites")
+        } else {
+            Button {
+                if favorite {
+                    vm.removeFavorite(id)
+                } else {
+                    vm.addFavorite(id, name: name)
+                }
+            } label: {
+                Image(systemName: favorite ? "star.fill" : "star")
+                    .font(.headline)
+                    .foregroundStyle(favorite ? Color.orange : Color.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-        } label: {
-            Image(systemName: isFavorite ? "star.fill" : "star")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(isFavorite ? accentOrange : secondaryText)
-                .frame(width: 38, height: 38)
-                .background(.primary.opacity(0.07), in: Circle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(favorite ? "Remove \(name) from Favorites" : "Add \(name) to Favorites")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isFavorite ? "Remove \(sat.name) from Favorites" : "Add \(sat.name) to Favorites")
-        .accessibilityAddTraits(isFavorite ? .isSelected : [])
-        .disabled(isFavorite && sat.id == 25544)
-        .opacity(isFavorite && sat.id == 25544 ? 0.75 : 1)
     }
 
     private func shortSummary(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String {
@@ -904,122 +832,6 @@ struct SatelliteTrackingView: View {
         SatelliteTrackingView.dateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
     }
 
-    private func statusBadge(title: String, symbol: String, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.caption.weight(.bold))
-            Text(title)
-                .font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.24), in: Capsule())
-        .overlay {
-            Capsule()
-                .stroke(tint.opacity(0.55), lineWidth: 1)
-        }
-    }
-
-    private func infoStrip(title: String, detail: String, symbol: String, tint: Color) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(width: 20)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(primaryText)
-                Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(secondaryText)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func metricTile(title: String, value: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(primaryText)
-                .contentTransition(.numericText())
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(secondaryText)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func frequencyMetric(title: String, nominal: Double, live: Double?, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Circle()
-                    .fill(tint)
-                    .frame(width: 8, height: 8)
-            }
-
-            Text((live ?? (nominal > 0 ? nominal : nil)).map { String(format: "%.5f MHz", $0) } ?? "—")
-                .font(.title3.monospacedDigit().weight(.semibold))
-                .minimumScaleFactor(0.75)
-                .lineLimit(1)
-                .foregroundStyle(primaryText)
-                .contentTransition(.numericText())
-
-            if let live, nominal > 0 {
-                Text(String(format: "Nominal %.5f MHz", nominal))
-                    .font(.caption)
-                    .foregroundStyle(secondaryText)
-                Text(String(format: "Doppler %+.0f Hz", (live - nominal) * 1_000_000))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(secondaryText)
-            } else {
-                Text(nominal > 0 ? "Nominal" : "Frequency unavailable")
-                    .font(.caption)
-                    .foregroundStyle(secondaryText)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(tint.opacity(0.25), lineWidth: 1)
-        }
-    }
-
-    private func customFrequencyField(title: String, value: Binding<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(secondaryText)
-
-            TextField(title, value: value, format: .number.precision(.fractionLength(0...5)))
-                .keyboardType(.decimalPad)
-                .textFieldStyle(.plain)
-                .font(.headline.monospacedDigit())
-                .foregroundStyle(primaryText)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
@@ -1035,70 +847,114 @@ struct SatelliteTrackingView: View {
     }()
 }
 
-private struct SatellitePanel<Accessory: View, Content: View>: View {
-    let title: String
-    let subtitle: String?
-    let accessory: Accessory
-    let content: Content
+private struct SatellitePassTimeline: View {
+    let pass: SatelliteTrackingViewModel.Pass
 
-    init(
-        title: String,
-        subtitle: String? = nil,
-        @ViewBuilder accessory: () -> Accessory,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.accessory = accessory()
-        self.content = content()
-    }
+    private var start: Date { Date(timeIntervalSince1970: TimeInterval(pass.startUTC)) }
+    private var peak: Date { Date(timeIntervalSince1970: TimeInterval(pass.maxUTC)) }
+    private var end: Date { Date(timeIntervalSince1970: TimeInterval(pass.endUTC)) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 16) {
-                    titleBlock
-                    Spacer(minLength: 0)
-                    accessory
-                }
-
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if context.date < end {
+                let active = context.date >= start
                 VStack(alignment: .leading, spacing: 12) {
-                    titleBlock
-                    accessory
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+                    HStack(alignment: .firstTextBaseline) {
+                        Label(active ? "In range now" : "Next pass",
+                              systemImage: active ? "dot.radiowaves.left.and.right" : "clock")
+                            .font(.headline)
+                        Spacer()
+                        Text(start, format: .dateTime.weekday().month().day())
+                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(active ? "Ends in" : "Starts in")
+                        Text(active ? end : start, style: .timer)
+                            .monospacedDigit()
+                    }
+                    .font(.title3.weight(.semibold))
+                    .accessibilityElement(children: .combine)
+                    if active {
+                        ProgressView(timerInterval: start...end, countsDown: false) {
+                            EmptyView()
+                        } currentValueLabel: {
+                            EmptyView()
+                        }
+                        .accessibilityLabel("Pass progress")
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack {
+                            milestone("Start", date: start)
+                            Spacer(minLength: 8)
+                            milestone("Peak \(Int(pass.maxEl.rounded()))°", date: peak)
+                            Spacer(minLength: 8)
+                            milestone("End", date: end)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
 
-            content
+                        VStack(alignment: .leading) {
+                            LabeledContent("Start") { Text(start, style: .time) }
+                            LabeledContent("Peak \(Int(pass.maxEl.rounded()))°") { Text(peak, style: .time) }
+                            LabeledContent("End") { Text(end, style: .time) }
+                        }
+                    }
+                }
+            } else {
+                Text("Pass ended")
+                    .foregroundStyle(.secondary)
+            }
         }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
     }
 
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func milestone(_ title: String, date: Date) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Text(date, style: .time)
+                .font(.body.monospacedDigit().weight(.medium))
         }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct SatellitePanel<Accessory: View, Content: View>: View {
+    let title: String
+    @ViewBuilder let accessory: Accessory
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    heading
+                    Spacer(minLength: 8)
+                    accessory
+                }
+                VStack(alignment: .leading) {
+                    heading
+                    accessory
+                }
+            }
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 20))
+    }
+
+    private var heading: some View {
+        Text(title)
+            .font(.title2.bold())
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
 private extension SatellitePanel where Accessory == EmptyView {
-    init(
-        title: String,
-        subtitle: String? = nil,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.init(title: title, subtitle: subtitle, accessory: { EmptyView() }, content: content)
+    init(title: String, @ViewBuilder content: () -> Content) {
+        self.init(title: title, accessory: { EmptyView() }, content: content)
     }
 }

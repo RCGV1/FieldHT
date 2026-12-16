@@ -3,192 +3,173 @@ import SwiftUI
 struct SatelliteSearchView: View {
     @ObservedObject var vm: SatelliteTrackingViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var searchText: String = ""
+    @State private var searchText = ""
 
     private var trimmed: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var quickPicks: [SatelliteTrackingViewModel.SatelliteRow] {
-        var seen = Set<Int>()
-        var rows: [SatelliteTrackingViewModel.SatelliteRow] = []
-
-        for sat in vm.nowSoonSatellites.prefix(6) where seen.insert(sat.id).inserted {
-            rows.append(sat)
-        }
-
-        for sat in vm.favoriteSatellites.prefix(8) where seen.insert(sat.id).inserted {
-            rows.append(sat)
-        }
-
-        return rows
+    private var favorites: [SatelliteTrackingViewModel.SatelliteRow] {
+        vm.catalogFavorites
     }
 
-    private var suggestions: [SatelliteTrackingViewModel.SatelliteRow] {
-        Array(quickPicks.prefix(6))
+    private var upcoming: [SatelliteTrackingViewModel.SatelliteRow] {
+        Array(vm.nowSoonSatellites.lazy.filter { !vm.favoriteSatelliteIds.contains($0.id) }.prefix(6))
     }
 
     var body: some View {
         List {
             if trimmed.isEmpty {
-                Section {
-                    if quickPicks.isEmpty {
-                        ContentUnavailableView(
-                            "Start Searching",
-                            systemImage: "magnifyingglass",
-                            description: Text("Search by satellite name or NORAD number, or pick from the next useful passes once they load.")
-                        )
-                        .listRowBackground(Color.clear)
-                    } else {
-                        ForEach(quickPicks) { sat in
-                            browserRow(for: sat, detail: quickPickDetail(for: sat))
-                        }
-                    }
-                } header: {
-                    Text("Quick Picks")
-                } footer: {
-                    Text("Select a satellite to preview its pass and frequencies.")
-                }
+                browseSections
             } else {
-                Section {
-                    if vm.isSearching {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Searching catalog…")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if vm.searchResults.isEmpty {
-                        ContentUnavailableView(
-                            "No Matches",
-                            systemImage: "satellite.dish",
-                            description: Text("Try a different callsign, common name, or NORAD number.")
-                        )
-                        .listRowBackground(Color.clear)
-                    } else {
-                        ForEach(vm.searchResults) { sat in
-                            browserRow(for: sat, detail: resultDetail(for: sat))
-                        }
-                    }
-                } header: {
-                    Text("Results")
-                }
+                resultSections
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Browse Satellites")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .confirmationAction) {
                 Button("Done") { dismiss() }
             }
         }
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Satellite name or NORAD"
+            prompt: "Name, callsign, or NORAD ID"
         )
-        .searchSuggestions {
-            ForEach(suggestions) { sat in
-                Button {
-                    searchText = sat.name
-                } label: {
-                    Text(sat.name)
-                }
-                .searchCompletion(sat.name)
+        .onChange(of: searchText, initial: true) { vm.updateSearch(searchText) }
+        .task { vm.warmSatelliteSearchIndex() }
+        .onDisappear { vm.updateSearch("") }
+    }
+
+    @ViewBuilder
+    private var browseSections: some View {
+        if !upcoming.isEmpty {
+            Section("Visible or Upcoming") {
+                ForEach(upcoming) { browserRow(for: $0) }
             }
         }
-        .onChange(of: searchText) {
-            vm.updateSearch(searchText)
+        if !favorites.isEmpty {
+            Section("Favorites") {
+                ForEach(favorites) { browserRow(for: $0) }
+            }
         }
-        .onAppear {
-            vm.warmSatelliteSearchIndex()
-            searchText = ""
-            vm.updateSearch("")
-        }
-        .onDisappear {
-            vm.updateSearch("")
+        if upcoming.isEmpty && favorites.isEmpty {
+            ContentUnavailableView(
+                "Find a Satellite", systemImage: "satellite.dish",
+                description: Text("Search by name, callsign, or NORAD ID to preview its frequencies and passes.")
+            )
+            .listRowBackground(Color.clear)
         }
     }
 
-    private func browserRow(for sat: SatelliteTrackingViewModel.SatelliteRow, detail: String) -> some View {
-        HStack(spacing: 12) {
-            Button {
-                if vm.selectedSatelliteId != sat.id {
-                    vm.stopTracking()
-                    vm.selectSatellite(sat.id, name: sat.name)
+    @ViewBuilder
+    private var resultSections: some View {
+        if !vm.searchResults.isEmpty {
+            Section("Results") {
+                ForEach(vm.searchResults) { browserRow(for: $0) }
+            }
+        }
+
+        if vm.isSearching {
+            Section {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Searching catalog…")
+                        .foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine)
+            }
+        } else if vm.searchUnavailable {
+            Section {
+                Label("Satellite catalog unavailable", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                Button("Try Again") { vm.updateSearch(searchText) }
+            }
+        } else if vm.searchResults.isEmpty {
+            if trimmed.count < 2 {
+                Text("Enter at least two characters to search the catalog.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ContentUnavailableView.search(text: trimmed)
+                    .listRowBackground(Color.clear)
+            }
+        }
+    }
+
+    private func browserRow(for satellite: SatelliteTrackingViewModel.SatelliteRow) -> some View {
+        let selected = vm.selectedSatelliteId == satellite.id
+        let favorite = vm.favoriteSatelliteIds.contains(satellite.id)
+        let lockedFavorite = favorite && satellite.id == 25544
+        return HStack(spacing: 8) {
+            Button {
+                if !selected { vm.selectSatellite(satellite.id, name: satellite.name) }
                 dismiss()
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(sat.name)
+                    Text(satellite.name)
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text(detail)
-                        .font(.subheadline)
+                    Text("NORAD \(String(satellite.id))")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                    Text("NORAD \(sat.id)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                    if let detail = passDetail(for: satellite) {
+                        Text(detail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            Button {
-                toggleFavorite(for: sat)
-            } label: {
-                Image(systemName: vm.favoriteSatelliteIds.contains(sat.id) ? "star.fill" : "star")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(vm.favoriteSatelliteIds.contains(sat.id) ? .orange : .secondary)
-                    .frame(width: 36, height: 36)
-                    .background(Color.secondary.opacity(0.08), in: Circle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            if selected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(vm.favoriteSatelliteIds.contains(sat.id)
-                                ? "Remove \(sat.name) from Favorites" : "Add \(sat.name) to Favorites")
-            .disabled(vm.favoriteSatelliteIds.contains(sat.id) && sat.id == 25544)
-            .opacity(vm.favoriteSatelliteIds.contains(sat.id) && sat.id == 25544 ? 0.75 : 1)
+            if lockedFavorite {
+                Image(systemName: "star.fill")
+                    .foregroundStyle(.orange)
+                    .frame(width: 44, height: 44)
+                    .accessibilityLabel("In Favorites")
+            } else {
+                Button {
+                    if favorite {
+                        vm.removeFavorite(satellite.id)
+                    } else {
+                        vm.addFavorite(satellite.id, name: satellite.name)
+                    }
+                } label: {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                        .foregroundStyle(favorite ? Color.orange : .secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(favorite
+                                    ? "Remove \(satellite.name) from Favorites" : "Add \(satellite.name) to Favorites")
+            }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
     }
 
-    private func toggleFavorite(for sat: SatelliteTrackingViewModel.SatelliteRow) {
-        if vm.favoriteSatelliteIds.contains(sat.id) {
-            vm.removeFavorite(sat.id)
-        } else {
-            vm.addFavorite(sat.id, name: sat.name)
+    private func passDetail(for satellite: SatelliteTrackingViewModel.SatelliteRow) -> String? {
+        let now = Date()
+        if let pass = satellite.passes?.first(where: { Double($0.endUTC) > now.timeIntervalSince1970 }) {
+            let start = Date(timeIntervalSince1970: TimeInterval(pass.startUTC))
+            if start <= now {
+                let end = Date(timeIntervalSince1970: TimeInterval(pass.endUTC))
+                return "Visible until \(end.formatted(date: .omitted, time: .shortened))"
+            }
+            return "Next pass \(start.formatted(date: .abbreviated, time: .shortened))"
         }
-    }
-
-    private func quickPickDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String {
-        if let detail = passDetail(for: sat) { return detail }
-        if let elevation = sat.elevationDeg, elevation > 0 {
-            return String(format: "Visible now • elevation %.0f°", elevation)
+        if let elevation = satellite.elevationDeg, elevation > 0 {
+            return "Visible at \(Int(elevation.rounded()))° elevation"
         }
-        return "Pass time unavailable"
+        return nil
     }
-
-    private func resultDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String {
-        passDetail(for: sat) ?? "Pass time unavailable"
-    }
-
-    private func passDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String? {
-        let now = Int(Date().timeIntervalSince1970)
-        guard let pass = sat.passes?.first(where: { $0.endUTC > now }) else { return nil }
-        if pass.startUTC <= now {
-            let end = Date(timeIntervalSince1970: TimeInterval(pass.endUTC))
-            return "In range now • ends \(end.formatted(date: .omitted, time: .shortened))"
-        }
-        let date = Date(timeIntervalSince1970: TimeInterval(pass.startUTC))
-        return "\(Self.timeFormatter.string(from: date)) • max \(Int(pass.maxEl.rounded()))°"
-    }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter
-    }()
 }

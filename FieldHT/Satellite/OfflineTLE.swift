@@ -151,6 +151,13 @@ actor TLEStore {
         }
     }
 
+    func recordForPass(noradId: Int, fallbackName: String?) async -> TLERecord? {
+        ensureFresh(noradId: noradId, fallbackName: fallbackName)
+        if let cached = cachedRecord(noradId: noradId) { return cached }
+        await inFlight[noradId]?.value
+        return cachedRecord(noradId: noradId)
+    }
+
     private func fetchAndStore(noradId: Int, fallbackName: String?) async {
         defer { inFlight[noradId] = nil }
         do {

@@ -93,7 +93,7 @@ struct MacWorkspaceView: View {
                         Button("Stop Transmission", systemImage: "stop.fill") { session.audio.stopTransmitting() }
                             .tint(.red)
                     }
-                    if session.connecting || session.connected {
+                    if page != .connection, session.connecting || session.connected {
                         Button(session.connecting ? "Cancel" : "Disconnect") { session.disconnect() }
                     }
                 }
@@ -130,93 +130,104 @@ private struct MacGlobalStatus: View {
 private struct MacConnectionView: View {
     @Bindable var session: MacRadioSession
     @State private var showAllDevices = false
-    private var visibleRadios: [PairedRadio] { session.radios.filter { session.isOffline || showAllDevices || $0.isLikelyRadio } }
+
+    private var visibleRadios: [PairedRadio] {
+        session.radios.filter { session.isOffline || showAllDevices || $0.isLikelyRadio }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                MacPanel {
-                    HStack(alignment: .top, spacing: 16) {
-                        Image(systemName: session.connected ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right")
-                            .font(.title2).foregroundStyle(session.connected ? .green : MacTheme.orange)
-                            .frame(width: 52, height: 52)
-                            .background((session.connected ? Color.green : MacTheme.orange).opacity(0.13), in: Circle())
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(session.connected ? "CONNECTED RADIO" : "RADIO").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            Text(session.connected ? session.connectedName : "Connect your radio").font(.title2.bold())
-                            Text(session.connecting ? session.connectionMessage : session.connected
-                                 ? "Ready to control your radio. Disconnect here to switch devices."
-                                 : "Pair your radio with this Mac, then select it below. Audio uses a separate Bluetooth Classic link.")
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    if session.connecting {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text(session.connectionMessage).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Cancel Connection", role: .cancel) { session.disconnect() }
-                        }
-                    } else if session.connected {
-                        HStack {
-                            Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
-                            #if DEBUG
-                            if session.isOffline {
-                                Button("Interrupt Fixture Link") { session.interruptOfflineLink() }
-                            }
-                            #endif
-                        }
-                    }
-                    Toggle("Reconnect Automatically", isOn: $session.autoReconnect)
-                    Text(session.isOffline
-                         ? "This in-process peer lets you test settings and channel programming."
-                         : "Automatic attempts stop after three failures. Cancel stops this session without forgetting your Mac's Bluetooth pairing.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Text(session.isOffline ? "Offline Radio Fixture" : "Paired Radios").font(.headline)
-                MacPanel {
+        Form {
+            Section("Radio") {
+                if session.connecting {
                     HStack {
-                        if !session.isOffline {
-                            Button("Bluetooth Settings...", systemImage: "gearshape") {
-                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
-                            }
-                        }
-                        Button("Refresh", systemImage: "arrow.clockwise") { session.refreshDevices() }
+                        ProgressView(session.connectionMessage)
+                            .controlSize(.small)
                         Spacer()
-                        Toggle("Show all devices", isOn: $showAllDevices).toggleStyle(.checkbox)
+                        Button("Cancel Connection", role: .cancel) { session.disconnect() }
                     }
-                    if visibleRadios.isEmpty {
-                        ContentUnavailableView("No paired radios", systemImage: "antenna.radiowaves.left.and.right",
-                                               description: Text("Pair your radio in Bluetooth Settings, then refresh. For a custom name, turn on Show all devices."))
+                } else if session.connected {
+                    LabeledContent {
+                        Button("Disconnect", role: .destructive) { session.disconnect() }
+                    } label: {
+                        Label(session.connectedName, systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
                     }
-                    ForEach(visibleRadios) { radio in
-                        Divider()
-                        HStack(spacing: 14) {
-                            Image(systemName: "radio").font(.title2).foregroundStyle(.blue)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(radio.name).font(.headline)
-                                Text("\(radio.id)  \(radio.hasAudioService ? "Radio audio available" : "Compatibility checked on connection")")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Connect") { session.connect(to: radio) }.buttonStyle(.borderedProminent)
-                                .disabled(session.connecting)
-                        }.padding(.vertical, 6)
+                    #if DEBUG
+                    if session.isOffline {
+                        Button("Interrupt Fixture Link") { session.interruptOfflineLink() }
                     }
+                    #endif
+                } else {
+                    Text("No radio connected")
+                        .foregroundStyle(.secondary)
                 }
-                if let info = session.deviceInfo {
-                    Text("Connected Radio").font(.headline)
-                    MacPanel {
+                Toggle("Reconnect Automatically", isOn: $session.autoReconnect)
+            }
+
+            Section {
+                ForEach(visibleRadios) { radio in
+                    pairedRadioRow(radio)
+                }
+                if visibleRadios.isEmpty {
+                    Text("No paired radios found")
+                        .foregroundStyle(.secondary)
+                }
+                if !session.isOffline {
+                    Toggle("Show All Bluetooth Devices", isOn: $showAllDevices)
+                }
+                HStack {
+                    if !session.isOffline {
+                        Button("Bluetooth Settings…", systemImage: "gear") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")!)
+                        }
+                    }
+                    Spacer()
+                    Button("Refresh Radios", systemImage: "arrow.clockwise") { session.refreshDevices() }
+                }
+            } header: {
+                Text(session.isOffline ? "Offline Radio Fixture" : "Paired Radios")
+            } footer: {
+                if !session.isOffline, visibleRadios.isEmpty {
+                    Text("Pair the radio in Bluetooth Settings, then refresh this list.")
+                }
+            }
+
+            if let info = session.deviceInfo {
+                Section {
+                    DisclosureGroup("Radio Details") {
                         LabeledContent("Product", value: String(info.productID))
                         LabeledContent("Firmware", value: String(info.firmwareVersion))
                         LabeledContent("Hardware", value: String(info.hardwareVersion))
-                        LabeledContent("Audio", value: session.supportsAudio ? "BS AOC available" : "Not advertised by this radio")
+                        LabeledContent("Radio Audio", value: session.supportsAudio ? "BS AOC available" : "Unavailable")
                     }
                 }
             }
-            .padding(24).frame(maxWidth: 1000)
-            .frame(maxWidth: .infinity)
-        }.background(MacTheme.pageBackground)
+        }
+        .formStyle(.grouped)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func pairedRadioRow(_ radio: PairedRadio) -> some View {
+        LabeledContent {
+            if session.connectedRadioAddress == radio.id {
+                Text("Connected").foregroundStyle(.secondary)
+            } else {
+                Button("Connect") { session.connect(to: radio) }
+                    .disabled(session.connecting)
+                    .accessibilityLabel("Connect to \(radio.name)")
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(radio.name, systemImage: "radio")
+                if radio.hasAudioService {
+                    Text("Radio audio available")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .help(radio.id)
+        }
     }
 }
 

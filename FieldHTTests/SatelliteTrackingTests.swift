@@ -5,6 +5,32 @@ import XCTest
 
 @MainActor
 final class SatelliteTrackingTests: XCTestCase {
+    func testSatelliteCatalogFindsAnAliasThatDoesNotMatchTheDisplayName() {
+        let viewModel = SatelliteTrackingViewModel()
+        XCTAssertTrue(viewModel.catalogFavorites.contains { $0.id == 25_544 && $0.name == "ISS" })
+
+        let alias = SatelliteTrackingViewModel.searchScore(name: "ISS (ZARYA)", aliases: "RS0ISS", id: 25_544, query: "rs0iss")
+        let unrelated = SatelliteTrackingViewModel.searchScore(name: "ISS (ZARYA)", aliases: "RS0ISS", id: 25_544, query: "AO-91")
+        let exactID = SatelliteTrackingViewModel.searchScore(name: "ISS (ZARYA)", aliases: "RS0ISS", id: 25_544, query: "25544")
+        XCTAssertGreaterThan(alias, 0)
+        XCTAssertLessThanOrEqual(unrelated, 0)
+        XCTAssertGreaterThan(exactID, alias)
+    }
+
+    func testRadioRetuneRequiresACompleteFrequencyPlanForTheSelection() {
+        let viewModel = SatelliteTrackingViewModel()
+        XCTAssertFalse(viewModel.canApplyFrequencyPlan)
+        viewModel.selectedSatelliteId = 25_544
+        viewModel.nominalRxMHz = 437.8
+        viewModel.nominalTxMHz = 0
+        XCTAssertFalse(viewModel.canApplyFrequencyPlan)
+        viewModel.nominalTxMHz = 145.99
+        viewModel.isLoadingFrequencies = true
+        XCTAssertFalse(viewModel.canApplyFrequencyPlan)
+        viewModel.isLoadingFrequencies = false
+        XCTAssertTrue(viewModel.canApplyFrequencyPlan)
+    }
+
     func testDopplerCorrectionSignsAndHertzAcrossSyntheticPass() throws {
         let samples: [(Double, Int, Int)] = [
             (-7_500, 435_010_883, 144_996_372),

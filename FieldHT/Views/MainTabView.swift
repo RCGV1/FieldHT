@@ -20,7 +20,7 @@ struct MainTabView: View {
     var body: some View {
         TabView(selection: $page) {
             tabContainer {
-                RadioControlView()
+                RadioControlView(openConnect: { page = .connect })
             }
             .tabItem {
                 Label("Radio", systemImage: "radio")

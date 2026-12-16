@@ -43,6 +43,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         let altitudeKm: Double?
         let elevationDeg: Double?
         var passes: [Pass]?
+        var aliases: String? = nil
     }
 
     @Published var isLocationAuthorized: Bool = false
@@ -69,6 +70,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     @Published var searchText: String = ""
     @Published var searchResults: [SatelliteRow] = []
     @Published var isSearching: Bool = false
+    @Published private(set) var searchUnavailable = false
 
     // Filter for "Discover" and "Now/Soon" lists.
     @Published var minElevationDeg: Double = 5 {
@@ -145,7 +147,16 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     private static let pinnedKey = "com.fieldHT.sat.pinnedNoradIds"
     private static let favoritesKey = "com.fieldHT.sat.favoriteNoradIds"
-    private var passCache: [Int: [Pass]] = [:]
+    @Published private var passCache: [Int: [Pass]] = [:]
+    var selectedPasses: [Pass] {
+        selectedSatelliteId.map { upcomingPasses(for: $0) } ?? []
+    }
+
+    private func upcomingPasses(for satelliteId: Int) -> [Pass] {
+        let now = Date().timeIntervalSince1970
+        return passCache[satelliteId, default: []].filter { Double($0.endUTC) > now }
+    }
+
     private var passCacheLocation: CLLocation?
 
     private var passFetchInFlightCount: Int = 0
@@ -170,6 +181,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     private var refreshTask: Task<Void, Never>?
     private var passFetchTask: Task<Void, Never>?
+    private var selectedPassTask: Task<Void, Never>?
 
     private static let positionsWindowSeconds: Int = 60
 
@@ -477,7 +489,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         for id in ids {
             let name = favoriteNameCache[id] ?? discoverSatellites.first(where: { $0.id == id })?.name ?? "NORAD \(id)"
-            let cachedPass = passCache[id]
+            let cachedPass = upcomingPasses(for: id)
             rows.append(SatelliteRow(id: id, name: name, footprintLat: 0, footprintLng: 0, altitudeKm: nil, elevationDeg: nil, passes: cachedPass))
 
             // Prefetch TLE for favorites so we can track without cell reception later.
@@ -492,7 +504,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         do {
             for sat in rows {
                 if Task.isCancelled { return }
-                if passCache[sat.id] != nil { continue }
+                if !upcomingPasses(for: sat.id).isEmpty { continue }
                 guard let tle = await tleStore.cachedRecord(noradId: sat.id) else { continue }
 
                 if let pass = try await SatPassPredictor.nextPass(
@@ -532,6 +544,10 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         if selectedSatelliteId != satId {
             if isTracking { stopTracking() }
             clearSelectedObservation()
+            nominalRxMHz = 0
+            nominalTxMHz = 0
+            selectedPassTask?.cancel()
+            selectedPassTask = nil
         }
         selectedSatelliteId = satId
 
@@ -551,20 +567,18 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             await tleStore.ensureFresh(noradId: satId, fallbackName: satName, nowUnix: Date().timeIntervalSince1970)
         }
 
-        if passCache[satId] == nil {
-            Task { [weak self] in
-                await self?.fetchPassForSatellite(satId)
-            }
-        }
+        refreshSelectedPassIfNeeded()
     }
 
     func onFrequencyOptionChanged(radioManager: RadioManager) {
         resetRadioRetuning()
+        rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: false)
         applySelectedFrequencyOptionToNominal()
         scheduleFreqModeParameterSync(radioManager: radioManager)
     }
 
     func setAutoApplyEnabled(_ enabled: Bool, radioManager: RadioManager) {
+        guard !enabled || canApplyFrequencyPlan else { return }
         autoApplyEnabled = enabled
         if enabled {
             onDopplerUpdated(radioManager: radioManager)
@@ -614,12 +628,15 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         passFetchTask?.cancel()
         passFetchTask = nil
+        selectedPassTask?.cancel()
+        selectedPassTask = nil
 
         nominalSyncTask?.cancel()
         nominalSyncTask = nil
 
         frequencyFetchTask?.cancel()
         frequencyFetchTask = nil
+        isLoadingFrequencies = false
 
         satelliteMetaTask?.cancel()
         satelliteMetaTask = nil
@@ -632,7 +649,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func applyDopplerToRadio(_ channel: ChannelType, radioManager: RadioManager) {
-        guard radioManager.isConnected, !radioManager.isTransmitting,
+        guard isTracking, canApplyFrequencyPlan, radioManager.isConnected, !radioManager.isTransmitting,
               let rx = dopplerRxMHz, let tx = dopplerTxMHz else { return }
         if shouldUseRadioSatMode(radioManager: radioManager) {
             maybeSendSatModeInfo(radioManager: radioManager, force: true)
@@ -641,7 +658,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     func onDopplerUpdated(radioManager: RadioManager) {
-        guard isTracking, autoApplyEnabled, radioManager.isConnected,
+        guard isTracking, autoApplyEnabled, canApplyFrequencyPlan, radioManager.isConnected,
               !radioManager.isTransmitting, let rx = dopplerRxMHz, let tx = dopplerTxMHz else { return }
         if shouldUseRadioSatMode(radioManager: radioManager) {
             maybeSendSatModeInfo(radioManager: radioManager)
@@ -919,7 +936,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                 self.pendingRetune = nil
                 guard !Task.isCancelled, self.retuneGeneration == generation,
                       radioManager.isConnected, radioManager.radioController === request.controller else { return }
-                guard !radioManager.isTransmitting else { continue }
+                guard !radioManager.isTransmitting, self.canApplyFrequencyPlan else { continue }
                 guard self.retunePolicy.shouldApply(request.target, thresholdHz: self.autoApplyMinDeltaHz,
                     holdDuringReceive: self.holdRetuningWhileReceiving, isReceiving: radioManager.isReceiving,
                     force: request.force) else { continue }
@@ -1005,10 +1022,13 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         frequencyFetchTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isLoadingFrequencies = false }
+            defer {
+                if !Task.isCancelled { self.isLoadingFrequencies = false }
+            }
 
             do {
                 let txs = try await satnogs.transmitters(noradId: satId)
+                try Task.checkCancellation()
                 let options = Self.frequencyOptions(from: Self.transmittersForFrequencyOptions(txs, satNoradId: satId))
                 if options.isEmpty {
                     self.frequencyErrorMessage = "No supported VHF/UHF frequencies for \(name ?? String(satId))"
@@ -1028,7 +1048,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
                 self.applySelectedFrequencyOptionToNominal()
             } catch {
-                if Self.isCancellationLike(error) { return }
+                if Task.isCancelled || Self.isCancellationLike(error) { return }
                 self.frequencyErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
@@ -1125,7 +1145,16 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     // MARK: - Search / Add Favorites
 
-    private static func searchScore(name: String, id: Int, query: String) -> Int {
+    var catalogFavorites: [SatelliteRow] {
+        let saved = favoriteSatellites.filter { favoriteSatelliteIds.contains($0.id) }
+        let loaded = Set(saved.map(\.id))
+        return saved + favoriteSatelliteIds.subtracting(loaded).sorted().map { id in
+            SatelliteRow(id: id, name: favoriteNameCache[id] ?? "NORAD \(id)",
+                         footprintLat: 0, footprintLng: 0, altitudeKm: nil, elevationDeg: nil, passes: nil)
+        }
+    }
+
+    static func searchScore(name: String, aliases: String? = nil, id: Int, query: String) -> Int {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return 0 }
 
@@ -1145,6 +1174,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         else if n.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains(where: { $0.hasPrefix(q) }) {
             score = max(score, 750)
         } else if n.contains(q) { score = max(score, 700) }
+        if aliases?.lowercased().contains(q) == true { score = max(score, 650) }
 
         // Shorter names are usually better matches.
         score -= min(40, n.count / 4)
@@ -1157,8 +1187,8 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             let aFav = favoriteSatelliteIds.contains(a.id)
             let bFav = favoriteSatelliteIds.contains(b.id)
 
-            let aScore = Self.searchScore(name: a.name, id: a.id, query: q) + (aFav ? 200 : 0)
-            let bScore = Self.searchScore(name: b.name, id: b.id, query: q) + (bFav ? 200 : 0)
+            let aScore = Self.searchScore(name: a.name, aliases: a.aliases, id: a.id, query: q)
+            let bScore = Self.searchScore(name: b.name, aliases: b.aliases, id: b.id, query: q)
 
             if aScore != bScore { return aScore > bScore }
             if aFav != bFav { return aFav && !bFav }
@@ -1172,6 +1202,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         searchTask?.cancel()
+        searchUnavailable = false
 
         if trimmed.isEmpty {
             searchResults = []
@@ -1180,25 +1211,15 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         }
 
         // Instant local match for anything we already know.
-        let local = lastAboveRows + favoriteSatellites + discoverSatellites
-        if !local.isEmpty {
-            var byId: [Int: SatelliteRow] = [:]
-            byId.reserveCapacity(local.count)
-
-            for r in local {
-                let score = Self.searchScore(name: r.name, id: r.id, query: trimmed)
-                if score <= 0 { continue }
-                if let existing = byId[r.id] {
-                    let existingScore = Self.searchScore(name: existing.name, id: existing.id, query: trimmed)
-                    if score > existingScore { byId[r.id] = r }
-                } else {
-                    byId[r.id] = r
-                }
+        let local = lastAboveRows + catalogFavorites + discoverSatellites
+        var localMatches: [Int: SatelliteRow] = [:]
+        for row in local {
+            let score = Self.searchScore(name: row.name, aliases: row.aliases, id: row.id, query: trimmed)
+            if score > 0, localMatches[row.id] == nil {
+                localMatches[row.id] = row
             }
-
-            let sorted = sortSearchResults(Array(byId.values), query: trimmed)
-            searchResults = Array(sorted.prefix(25))
         }
+        searchResults = Array(sortSearchResults(Array(localMatches.values), query: trimmed).prefix(25))
 
         // Debounced network search (SatNOGS) for new satellites.
         if trimmed.count < 2 {
@@ -1212,44 +1233,31 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return }
 
-            let query = trimmed
-
-            defer { self.isSearching = false }
+            defer {
+                if !Task.isCancelled { self.isSearching = false }
+            }
 
             do {
-                let sats = try await satnogs.satellites(search: trimmed, limit: 25)
-                var mapped: [SatelliteRow] = sats.compactMap { s in
-                    guard let norad = s.noradCatId else { return nil }
-                    let name = (s.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                        ?? "NORAD \(norad)"
-                    return SatelliteRow(id: norad, name: name, footprintLat: 0, footprintLng: 0, altitudeKm: nil, elevationDeg: nil, passes: self.passCache[norad])
+                let satellites = try await satnogs.satellites(search: trimmed, limit: 25)
+                try Task.checkCancellation()
+
+                var byId = Dictionary(uniqueKeysWithValues: self.searchResults.map { ($0.id, $0) })
+                for satellite in satellites {
+                    guard let norad = satellite.noradCatId else { continue }
+                    let name = satellite.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = name.flatMap { $0.isEmpty ? nil : $0 } ?? "NORAD \(norad)"
+                    guard Self.searchScore(name: title, aliases: satellite.names, id: norad, query: trimmed) > 0 else { continue }
+                    var row = byId[norad] ?? SatelliteRow(
+                        id: norad, name: title, footprintLat: 0, footprintLng: 0, altitudeKm: nil,
+                        elevationDeg: nil, passes: self.passCache[norad]
+                    )
+                    row.aliases = satellite.names
+                    byId[norad] = row
                 }
 
-                // Ensure results are relevant even if server-side filtering is broken.
-                mapped = mapped.filter { Self.searchScore(name: $0.name, id: $0.id, query: query) > 0 }
-
-                // Drop stale responses if the user kept typing.
-                if self.searchText.trimmingCharacters(in: .whitespacesAndNewlines) != query {
-                    return
-                }
-
-                // Merge with existing results, keep best match.
-                var byId: [Int: SatelliteRow] = [:]
-                for r in self.searchResults { byId[r.id] = r }
-                for r in mapped {
-                    if let existing = byId[r.id] {
-                        let a = Self.searchScore(name: existing.name, id: existing.id, query: trimmed)
-                        let b = Self.searchScore(name: r.name, id: r.id, query: trimmed)
-                        if b > a { byId[r.id] = r }
-                    } else {
-                        byId[r.id] = r
-                    }
-                }
-
-                let merged = self.sortSearchResults(Array(byId.values), query: trimmed)
-                self.searchResults = Array(merged.prefix(25))
+                self.searchResults = Array(self.sortSearchResults(Array(byId.values), query: trimmed).prefix(25))
             } catch {
-                // Best-effort; keep whatever local results we had.
+                if !Task.isCancelled { self.searchUnavailable = true }
             }
         }
     }
@@ -1321,21 +1329,17 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         return allFrequencyOptions + [custom]
     }
 
-    private func applySelectedFrequencyOptionToNominal() {
-        guard let selected = frequencyOptions.first(where: { $0.id == selectedFrequencyOptionId }) else { return }
-        guard !selected.isCustom else { return }
-        if let rx = selected.rxMHz {
-            nominalRxMHz = rx
-        } else if let tx = selected.txMHz {
-            // Keep things usable for Doppler and sat-mode writes.
-            nominalRxMHz = tx
-        }
+    var canApplyFrequencyPlan: Bool {
+        !isLoadingFrequencies && selectedSatelliteId != nil &&
+            (0..<1073.741824).contains(nominalRxMHz) && nominalRxMHz > 0 &&
+            (0..<1073.741824).contains(nominalTxMHz) && nominalTxMHz > 0
+    }
 
-        if let tx = selected.txMHz {
-            nominalTxMHz = tx
-        } else if let rx = selected.rxMHz {
-            nominalTxMHz = rx
-        }
+    private func applySelectedFrequencyOptionToNominal() {
+        guard let selected = allFrequencyOptions.first(where: { $0.id == selectedFrequencyOptionId }),
+              !selected.isCustom else { return }
+        nominalRxMHz = selected.rxMHz ?? 0
+        nominalTxMHz = selected.txMHz ?? 0
     }
 
     private static func frequencyOptions(from transmitters: [SatNogTransmitter]) -> [SatFrequencyOption] {
@@ -1547,7 +1551,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     }
 
     private func selectedTonesFromFrequencyOption() -> (rx: Double?, tx: Double?) {
-        guard let selected = frequencyOptions.first(where: { $0.id == selectedFrequencyOptionId }) else { return (nil, nil) }
+        guard let selected = allFrequencyOptions.first(where: { $0.id == selectedFrequencyOptionId }) else { return (nil, nil) }
         guard !selected.isCustom else { return (nil, nil) }
         return (selected.rxCTCSSHz, selected.txCTCSSHz)
     }
@@ -1560,7 +1564,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         do {
             for sat in subset {
                 if Task.isCancelled { return }
-                if passCache[sat.id] != nil { continue }
+                if !upcomingPasses(for: sat.id).isEmpty { continue }
                 guard let tle = await tleStore.cachedRecord(noradId: sat.id) else { continue }
 
                 if let pass = try await SatPassPredictor.nextPass(
@@ -1580,14 +1584,27 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         }
     }
 
+    private func refreshSelectedPassIfNeeded() {
+        guard let id = selectedSatelliteId, observerLocation != nil,
+              selectedPassTask == nil, upcomingPasses(for: id).isEmpty else { return }
+        selectedPassTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled { self.selectedPassTask = nil }
+            }
+            await self.fetchPassForSatellite(id)
+        }
+    }
+
     private func fetchPassForSatellite(_ satId: Int) async {
         guard let obs = observerLocation else { return }
-        guard passCache[satId] == nil else { return }
+        guard upcomingPasses(for: satId).isEmpty else { return }
 
         beginPassFetch(clearStatus: true)
         defer { endPassFetch() }
         do {
-            guard let tle = await tleStore.cachedRecord(noradId: satId) else { return }
+            guard let tle = await tleStore.recordForPass(noradId: satId, fallbackName: selectedSatelliteName) else { return }
+            try Task.checkCancellation()
 
             if let pass = try await SatPassPredictor.nextPass(
                 tle: tle,
@@ -1595,6 +1612,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                 days: 1,
                 minElevation: minElevationDeg
             ) {
+                try Task.checkCancellation()
                 let mapped: [Pass] = [Pass(startUTC: pass.startUTC, maxEl: pass.maxEl, maxUTC: pass.maxUTC, endUTC: pass.endUTC)]
                 passCache[satId] = mapped
                 updatePassesInLists(satId: satId, passes: mapped)
@@ -1747,7 +1765,9 @@ extension SatelliteTrackingViewModel: CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let last = locations.last else { return }
+        let firstLocation = observerLocation == nil
         observerLocation = last
+        if firstLocation { refreshSelectedPassIfNeeded() }
 
         // Make sure favorites populate even if /above is slow/fails.
         if favoriteSatellites.isEmpty {
