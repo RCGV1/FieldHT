@@ -400,10 +400,20 @@ final class MacRadioSession {
         }
     }
 
+    var showsNoiseReduction: Bool {
+        connected && deviceInfo?.supportsNoiseReduction != false
+    }
+
     func updateSettings(_ update: @escaping (inout Settings) -> Void) async {
         await perform {
             let current = try await self.client.request(.readSettings)
-            let raw = try SettingsPatch.apply(to: current, update: update)
+            let raw = try SettingsPatch.apply(to: current) { settings in
+                let storedNoiseReduction = settings.noiseSuppressionEnabled
+                update(&settings)
+                if self.deviceInfo?.supportsNoiseReduction == false {
+                    settings.noiseSuppressionEnabled = storedNoiseReduction
+                }
+            }
             _ = try await self.client.request(.writeSettings, body: raw)
             self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
             try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))

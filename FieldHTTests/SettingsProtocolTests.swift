@@ -2,6 +2,19 @@ import XCTest
 @testable import FieldHT
 
 final class SettingsProtocolTests: XCTestCase {
+    func testV147DeviceInfoNoiseReductionBitIsIndependentOfSmartBeacon() throws {
+        var payload = Data([0x06, 0x01, 0x04, 0x01, 0x00, 0x93, 0xd0, 0x68, 0x1e, 0x54])
+        let stock = try ProtocolDecoder.decodeDeviceInfo(payload)
+        XCTAssertEqual(stock.firmwareVersion, 147)
+        XCTAssertEqual(stock.supportsNoiseReduction, false)
+        XCTAssertTrue(stock.supportsSmartBeacon)
+        payload[9] |= 0x08
+        let supported = try ProtocolDecoder.decodeDeviceInfo(payload)
+        XCTAssertEqual(supported.supportsNoiseReduction, true)
+        XCTAssertTrue(supported.supportsSmartBeacon)
+        XCTAssertEqual(supported.frequencyRangeCount, stock.frequencyRangeCount)
+    }
+
     func testScreenTimeoutEncodingClampsToFiveBitProtocolRange() throws {
         var settings = Settings.empty()
         settings.screenTimeout = 300

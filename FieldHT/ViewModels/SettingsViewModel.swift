@@ -485,8 +485,13 @@ public class SettingsViewModel: ObservableObject {
         updateSettings(current)
     }
 
+    var showsNoiseReduction: Bool {
+        guard let radioController, radioController.isConnected else { return false }
+        return radioController.deviceInfo.supportsNoiseReduction != false
+    }
+
     public func updateNoiseSuppressionEnabled(_ value: Bool) {
-        guard var current = settings else { return }
+        guard showsNoiseReduction, var current = settings else { return }
         current.noiseSuppressionEnabled = value
         updateSettings(current)
     }

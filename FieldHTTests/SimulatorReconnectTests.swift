@@ -19,6 +19,7 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionChannelWrites: [Data] = []
     var failedChannelSlots: Set<Int> = []
     var memorySlotCount: UInt8 = 2
+    var supportsNoiseReduction = false
     func selectMemorySlot(_ slot: UInt8) {
         status[1] = (status[1] & 0x0f) | ((slot & 0x0f) << 4)
         status[3] = (status[3] & 0xc3) | ((slot >> 4) << 2)
@@ -78,13 +79,20 @@ private final class RadioLinkFixture: BLEConnection {
         if enabled { status[0] |= 0x40 } else { status[0] &= ~0x40 }
     }
 
+    func setStoredNoiseReduction(_ value: Bool) throws {
+        var settings = try ProtocolDecoder.decodeSettings(settingsBody)
+        settings.noiseSuppressionEnabled = value
+        settingsBody = ProtocolEncoder.encodeSettings(settings)
+    }
+
     override func send(_ data: Data) throws {
         guard ready else { throw BLEError.notConnected }
         let request = try ProtocolDecoder.decodeMessage(data)
         guard let command = BasicCommand(rawValue: request.command) else { return }
         let response: Data
         switch command {
-        case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, memorySlotCount, 0])
+        case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, memorySlotCount,
+                                           supportsNoiseReduction ? 8 : 0])
         case .readSettings: response = Data([0]) + settingsBody
         case .writeSettings:
             guard request.body.count == settingsBody.count else { throw ProtocolError.invalidReply }
@@ -213,6 +221,47 @@ private final class RadioLinkFixture: BLEConnection {
 
 @MainActor
 final class SimulatorReconnectTests: XCTestCase {
+    func testNoiseReductionVisibilityAndStoredBitFollowTheConnectedRadio() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        let settings = SettingsViewModel()
+        try link.setStoredNoiseReduction(true)
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        settings.setRadioController(radio)
+        try await waitUntil { settings.settings != nil }
+        XCTAssertFalse(settings.showsNoiseReduction)
+        XCTAssertEqual(settings.settings?.noiseSuppressionEnabled, true)
+        settings.updateNoiseSuppressionEnabled(false)
+        XCTAssertEqual(settings.settings?.noiseSuppressionEnabled, true)
+        var draft = try XCTUnwrap(settings.settings)
+        draft.micGain = 2
+        try await radio.setSettings(draft)
+        let firstSave = try await radio.refreshSettings()
+        XCTAssertEqual(firstSave.micGain, 2)
+        XCTAssertTrue(firstSave.noiseSuppressionEnabled)
+
+        // The radio changes the stored bit after the settings screen loaded.
+        try link.setStoredNoiseReduction(false)
+        draft.micGain = 3
+        try await radio.setSettings(draft)
+        let saved = try await radio.refreshSettings()
+        XCTAssertEqual(saved.micGain, 3)
+        XCTAssertFalse(saved.noiseSuppressionEnabled)
+
+        link.supportsNoiseReduction = true
+        link.interrupt()
+        try await waitUntil { manager.isConnected && manager.radioController?.deviceInfo.supportsNoiseReduction == true }
+        settings.setRadioController(manager.radioController)
+        try await waitUntil { settings.settings?.noiseSuppressionEnabled == false }
+        XCTAssertTrue(settings.showsNoiseReduction)
+        settings.updateNoiseSuppressionEnabled(true)
+        try await waitUntil { manager.radioController?.settings.noiseSuppressionEnabled == true }
+        let confirmed = try await XCTUnwrap(manager.radioController).refreshSettings()
+        XCTAssertTrue(confirmed.noiseSuppressionEnabled)
+    }
+
     func testV147DisplayAndPTTReleaseRoundTripThroughTheCommandConnection() async throws {
         let (manager, link, id) = makeFixture()
         defer { manager.disconnect() }

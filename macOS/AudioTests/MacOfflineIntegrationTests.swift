@@ -7,6 +7,32 @@ import FieldHTMacCore
 
 @MainActor
 final class MacOfflineIntegrationTests: XCTestCase {
+    func testNoiseReductionVisibilityAndSettingsPreservationAcrossReconnect() async throws {
+        let peer = MacOfflineRadio()
+        peer.setStoredNoiseReduction(true)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        defer { session.disconnect() }
+        try await connect(session)
+        XCTAssertFalse(session.showsNoiseReduction)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+
+        await session.updateSettings {
+            $0.micGain = 4
+            $0.noiseSuppressionEnabled = false
+        }
+        XCTAssertEqual(session.settings?.micGain, 4)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+
+        session.disconnect()
+        XCTAssertFalse(session.showsNoiseReduction)
+        peer.supportsNoiseReduction = true
+        try await connect(session)
+        XCTAssertTrue(session.showsNoiseReduction)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+        await session.updateSettings { $0.noiseSuppressionEnabled = false }
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, false)
+    }
+
     func testV147DisplayChoicesWriteAndReadBackWithoutChangingKISSFlags() async throws {
         let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
         try await connect(session)

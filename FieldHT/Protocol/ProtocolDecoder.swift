@@ -57,7 +57,7 @@ public struct ProtocolDecoder {
         let supportDmr = try stream.readBool()
         let channelCount = try stream.readInt(8)
         let freqRangeCount = try stream.readInt(4)
-        _ = try stream.readBool() // supportNoiseReduction (not in DeviceInfo model)
+        let supportNoiseReduction = try stream.readBool()
         let supportSmartBeacon = try stream.readBool()
         _ = try stream.readInt(2) // pad
         
@@ -79,7 +79,8 @@ public struct ProtocolDecoder {
             supportsDMR: supportDmr,
             channelCount: channelCount,
             frequencyRangeCount: freqRangeCount,
-            supportsSmartBeacon: supportSmartBeacon
+            supportsSmartBeacon: supportSmartBeacon,
+            supportsNoiseReduction: supportNoiseReduction
         )
     }
     

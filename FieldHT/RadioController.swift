@@ -910,18 +910,25 @@ public class RadioController: ObservableObject {
     /// Set settings
     public func setSettings(_ newSettings: Settings) async throws {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard state != nil else {
+        guard let state else {
             throw RadioError.stateNotInitialized
         }
-        
-        try await connection.setSettings(newSettings)
+        var outgoingSettings = newSettings
+        if state.deviceInfo.supportsNoiseReduction == false {
+            let session = frequencyModeSession
+            outgoingSettings.noiseSuppressionEnabled = try await connection.getSettings().noiseSuppressionEnabled
+            guard frequencyModeSession == session, isConnected else { throw BLEError.notConnected }
+            try Task.checkCancellation()
+        }
+        let settingsToWrite = outgoingSettings
+        try await connection.setSettings(settingsToWrite)
         
         await MainActor.run {
             guard var currentState = self.state else { return }
             let previous = currentState.settings
-            currentState.settings = newSettings
+            currentState.settings = settingsToWrite
             self.state = currentState
-            self.refreshSelectedVFOs(previous: previous, current: newSettings)
+            self.refreshSelectedVFOs(previous: previous, current: settingsToWrite)
         }
     }
 

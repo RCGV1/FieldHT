@@ -20,6 +20,7 @@ public struct DeviceInfo: Codable, Equatable {
     public let channelCount: Int
     public let frequencyRangeCount: Int
     public let supportsSmartBeacon: Bool
+    public let supportsNoiseReduction: Bool?
     
     public init(
         vendorID: Int,
@@ -39,7 +40,8 @@ public struct DeviceInfo: Codable, Equatable {
         supportsDMR: Bool,
         channelCount: Int,
         frequencyRangeCount: Int,
-        supportsSmartBeacon: Bool
+        supportsSmartBeacon: Bool,
+        supportsNoiseReduction: Bool? = nil
     ) {
         self.vendorID = vendorID
         self.productID = productID
@@ -59,6 +61,7 @@ public struct DeviceInfo: Codable, Equatable {
         self.channelCount = channelCount
         self.frequencyRangeCount = frequencyRangeCount
         self.supportsSmartBeacon = supportsSmartBeacon
+        self.supportsNoiseReduction = supportsNoiseReduction
     }
     public static func empty() -> DeviceInfo {
         return DeviceInfo(

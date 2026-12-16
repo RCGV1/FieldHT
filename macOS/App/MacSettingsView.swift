@@ -36,6 +36,9 @@ struct MacSettingsView: View {
                         get: { session.settings?.disableBluetoothMic == false },
                         set: { enabled in Task { await session.updateSettings { $0.disableBluetoothMic = !enabled } } }
                     ))
+                    if session.showsNoiseReduction {
+                        Toggle("AI Noise Reduction", isOn: boolean(\.noiseSuppressionEnabled))
+                    }
                     Picker("Bluetooth Mic Gain", selection: integer(\.btMicGain)) {
                         ForEach(RadioPresentation.micGainOptions) { Text($0.label).tag($0.value) }
                     }

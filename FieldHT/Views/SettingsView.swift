@@ -260,10 +260,12 @@ private struct AudioSettingsView: View {
                     get: { viewModel.settings?.disableBluetoothMic == false },
                     set: { viewModel.updateDisableBluetoothMic(!$0) }
                 ))
-                Toggle("AI Noise Reduction", isOn: Binding(
-                    get: { viewModel.settings?.noiseSuppressionEnabled ?? false },
-                    set: viewModel.updateNoiseSuppressionEnabled
-                ))
+                if viewModel.showsNoiseReduction {
+                    Toggle("AI Noise Reduction", isOn: Binding(
+                        get: { viewModel.settings?.noiseSuppressionEnabled ?? false },
+                        set: viewModel.updateNoiseSuppressionEnabled
+                    ))
+                }
             } header: {
                 Text("Radio Audio")
             } footer: {
