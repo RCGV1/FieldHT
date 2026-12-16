@@ -13,6 +13,7 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionWrites: [UInt8] = []
     var mismatchedChannelID: Int?
     var channelRecords = [Int: Channel]()
+    var failedChannelSlots: Set<Int> = []
     var memorySlotCount: UInt8 = 2
     func selectMemorySlot(_ slot: UInt8) {
         status[1] = (status[1] & 0x0f) | ((slot & 0x0f) << 4)
@@ -88,6 +89,10 @@ private final class RadioLinkFixture: BLEConnection {
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
             channelReads.append(slot)
+            if failedChannelSlots.contains(slot) {
+                response = Data([ReplyStatus.invalidParameter.rawValue])
+                break
+            }
             let channel = mismatchedChannelID.map { Channel.empty(channelID: $0) }
                 ?? channelRecords[slot] ?? .empty(channelID: slot)
             response = Data([0]) + ProtocolEncoder.encodeChannel(channel)
@@ -512,6 +517,30 @@ final class SimulatorReconnectTests: XCTestCase {
         link.releaseHeldGroupNameReply()
         try await visibleSync.value
         try await waitUntil { radio.regionNames == ["Group One", "Group Two"] }
+    }
+
+    func testChannelSyncRetriesOnlyMissingSlotsAndStillSupportsFullRefresh() async throws {
+        let (manager, link, id) = makeFixture()
+        link.memorySlotCount = 30
+        link.failedChannelSlots = [11]
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        XCTAssertEqual(radio.channelsForCurrentRegion.count, 31)
+        XCTAssertNil(radio.channel(channelID: 11))
+
+        link.failedChannelSlots = []
+        let readsBeforeRetry = link.channelReads.count
+        let startedAt = ContinuousClock.now
+        _ = try await radio.hydrateChannels(refreshRegionNames: false, missingOnly: true)
+        print("iOS command fixture: one missing slot recovered in \(ContinuousClock.now - startedAt).")
+        XCTAssertEqual(Array(link.channelReads.dropFirst(readsBeforeRetry)), [11])
+        XCTAssertEqual(radio.channelsForCurrentRegion.count, 32)
+
+        let readsBeforeRefresh = link.channelReads.count
+        _ = try await radio.hydrateChannels(refreshRegionNames: false)
+        XCTAssertEqual(link.channelReads.count - readsBeforeRefresh, 32)
     }
 
     func testScanUpAndDownIgnoreDelayedStartStatusFromTheCommandPeer() async throws {

@@ -37,6 +37,10 @@ public class ChannelViewModel: ObservableObject {
     
     /// Set the radio controller and load channels
     public func setRadioController(_ controller: RadioController?) {
+        if radioController === controller {
+            loadChannels()
+            return
+        }
         print("ChannelViewModel: setRadioController called with \(controller == nil ? "nil" : "controller")")
         eventHandler?()
         eventHandler = nil
@@ -128,8 +132,8 @@ public class ChannelViewModel: ObservableObject {
         // RadioController typically updates state on events.
         
         eventHandler = controller.addEventHandler { [weak self] event in
-            Task { @MainActor in
-                guard let self = self else { return }
+            Task { @MainActor [weak self, weak controller] in
+                guard let self, let controller, self.radioController === controller else { return }
                 
                 // Always refresh data if likely changed
                 self.channels = controller.channelsForCurrentRegion

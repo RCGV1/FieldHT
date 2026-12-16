@@ -23,7 +23,7 @@ public class RadioController: ObservableObject {
     @Published public private(set) var isPerformingMaintenance = false
     private var channels: [Int: [Int: Channel]] = [:] // regionID -> channelID -> Channel
     private var backgroundHydrationTask: Task<Void, Never>?
-    private var channelHydrationTask: (id: UUID, regionID: Int, task: Task<Void, Error>)?
+    private var channelHydrationTask: (id: UUID, regionID: Int, missingOnly: Bool, task: Task<Void, Error>)?
     private let channelHydrationLock = NSLock()
     private var regionSwitchInProgress = false
     private var channelHydrationSuspended = false
@@ -393,10 +393,12 @@ public class RadioController: ObservableObject {
         status: Status? = nil,
         regionID: Int? = nil,
         refreshRegionNames: Bool = true,
-        preserveLiveStatus: Bool? = nil
+        preserveLiveStatus: Bool? = nil,
+        missingOnly: Bool = false
     ) async throws -> [String] {
         try await hydrateChannelRecords(
-            deviceInfo: deviceInfo, status: status, regionID: regionID, preserveLiveStatus: preserveLiveStatus
+            deviceInfo: deviceInfo, status: status, regionID: regionID, preserveLiveStatus: preserveLiveStatus,
+            missingOnly: missingOnly
         )
         var names = await MainActor.run { self.regionNames }
         if refreshRegionNames {
@@ -406,7 +408,7 @@ public class RadioController: ObservableObject {
     }
 
     private func hydrateChannelRecords(
-        deviceInfo: DeviceInfo?, status: Status?, regionID: Int?, preserveLiveStatus: Bool?
+        deviceInfo: DeviceInfo?, status: Status?, regionID: Int?, preserveLiveStatus: Bool?, missingOnly: Bool
     ) async throws {
         while true {
             try Task.checkCancellation()
@@ -427,7 +429,8 @@ public class RadioController: ObservableObject {
                 }
 
                 if let existingHydration = channelHydrationTask {
-                    let canJoinExisting = existingHydration.regionID == currentRegion
+                    let canJoinExisting = existingHydration.regionID == currentRegion &&
+                        (missingOnly || !existingHydration.missingOnly)
                     return ChannelHydrationDecision.waitForExisting(existingHydration.task, canJoin: canJoinExisting)
                 }
 
@@ -437,12 +440,14 @@ public class RadioController: ObservableObject {
                         deviceInfo: activeDeviceInfo,
                         status: activeStatus,
                         regionID: currentRegion,
-                        preserveLiveStatus: shouldPreserveLiveStatus
+                        preserveLiveStatus: shouldPreserveLiveStatus,
+                        missingOnly: missingOnly
                     )
                 }
                 channelHydrationTask = (
                     id: taskID,
                     regionID: currentRegion,
+                    missingOnly: missingOnly,
                     task: task
                 )
                 return ChannelHydrationDecision.started(taskID, task)
@@ -481,7 +486,8 @@ public class RadioController: ObservableObject {
         deviceInfo activeDeviceInfo: DeviceInfo,
         status activeStatus: Status,
         regionID currentRegion: Int,
-        preserveLiveStatus: Bool
+        preserveLiveStatus: Bool,
+        missingOnly: Bool
     ) async throws {
         let publishStatus = preserveLiveStatus ? nil : activeStatus
         var regionDict = channels[currentRegion] ?? [:]
@@ -498,6 +504,9 @@ public class RadioController: ObservableObject {
         var seen = Set<Int>()
         let slots = (selectedSlots + Array(0..<maxChannelsToLoad))
             .filter { (0..<maxChannelsToLoad).contains($0) && seen.insert($0).inserted }
+            .filter { !missingOnly || regionDict[$0] == nil }
+        let vfoSlots = [252, 251].filter { !missingOnly || regionDict[$0] == nil }
+        guard !slots.isEmpty || !vfoSlots.isEmpty else { return }
         for (index, slot) in slots.enumerated() {
             try Task.checkCancellation()
 
@@ -526,7 +535,7 @@ public class RadioController: ObservableObject {
         }
         
         // Explicitly load VFO channels (ids 252, 251)
-        for vfoID in [252, 251] {
+        for vfoID in vfoSlots {
             try Task.checkCancellation()
 
             do {

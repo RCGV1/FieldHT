@@ -15,9 +15,12 @@ struct ChannelListView: View {
     var radioController: RadioController?
 
     @State private var showRegions = false
-    @State private var isHydrating = false
-    @State private var retryCount = 0
-    @State private var isManualSwitch = false
+    @State private var syncTask: Task<Void, Never>?
+    @State private var syncID = UUID()
+    @State private var syncError: String?
+    @State private var retryAttempt = 1
+    @State private var switchingGroup: Int?
+    @State private var failedGroup: Int?
     @State private var showImportPicker = false
     @State private var isImporting = false
     @State private var importError: String?
@@ -38,33 +41,69 @@ struct ChannelListView: View {
         if isImporting {
             return "Importing channels..."
         }
-        if viewModel.isSaving {
-            return "Saving to radio..."
-        }
-        if retryCount > 0 {
-            return "Syncing with radio... (Attempt \(retryCount + 1)/\(maxRetries))"
-        }
-        return "Syncing with radio..."
+        return "Saving to radio…"
     }
 
-    private var channelActionsDisabled: Bool { isHydrating || isImporting || isDocumentImporting || viewModel.isSaving }
+    private var controller: RadioController? { radioController ?? radioManager.radioController }
+    private var isHydrating: Bool { syncTask != nil }
+    private var expectedSlots: Int { min(30, controller?.deviceInfo.channelCount ?? 0) }
+
+    private var loadedSlots: Int {
+        viewModel.channels.count { (0..<expectedSlots).contains($0.channelID) }
+    }
+
+    private var channelActionsDisabled: Bool {
+        isHydrating || isImporting || isDocumentImporting || viewModel.isSaving ||
+            (syncError != nil && loadedSlots < expectedSlots)
+    }
+
+    @ViewBuilder
+    private var syncStatus: some View {
+        if isHydrating || syncError != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if isHydrating {
+                    if let switchingGroup {
+                        ProgressView("Switching to group \(switchingGroup + 1)…")
+                    } else if expectedSlots > 0 {
+                        ProgressView(value: Double(loadedSlots), total: Double(expectedSlots)) {
+                            Text("Syncing with Radio")
+                                .font(.subheadline.weight(.semibold))
+                        } currentValueLabel: {
+                            Text(retryAttempt > 1
+                                 ? "\(loadedSlots) of \(expectedSlots) slots · Retry \(retryAttempt - 1) of \(maxRetries - 1)"
+                                 : "\(loadedSlots) of \(expectedSlots) slots read")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ProgressView("Syncing with Radio…")
+                    }
+                } else if let syncError {
+                    Label(syncError, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
+                    Button(failedGroup == nil ? "Retry Sync" : "Retry Group Switch") {
+                        startSync(switchingTo: failedGroup)
+                    }
+                        .buttonStyle(.bordered)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(.bar)
+            .overlay(alignment: .bottom) { Divider() }
+            .accessibilityIdentifier("channelSyncStatus")
+        }
+    }
 
     var body: some View {
         ZStack {
             List {
-                if isHydrating {
-                    Section { ProgressView(overlayMessage) }
-                }
                 if !viewModel.regions.isEmpty {
                     Section(header: Text("Current Memory Group")) {
                         Picker("Active Group", selection: Binding(
                             get: { viewModel.activeRegionIndex },
-                            set: { newIndex in
-                                isManualSwitch = true
-                                Task {
-                                    await hydrateAndSwitchRegion(to: newIndex)
-                                }
-                            }
+                            set: { startSync(switchingTo: $0) }
                         )) {
                             ForEach(Array(viewModel.regions.enumerated()), id: \.offset) { index, region in
                                 Text("\(index+1).  \(region)").tag(index)
@@ -75,17 +114,17 @@ struct ChannelListView: View {
                         Button(action: { showRegions = true }) {
                             Label("Manage Group Names", systemImage: "pencil")
                         }
-                        .disabled(isHydrating || isImporting || isDocumentImporting)
+                        .disabled(channelActionsDisabled)
                         
                         Button(action: { showImportPicker = true }) {
                             Label("Import from CSV", systemImage: "square.and.arrow.down")
                         }
-                        .disabled(isHydrating || isImporting || isDocumentImporting)
+                        .disabled(channelActionsDisabled)
 
                         Button(action: { showDocumentImportPicker = true }) {
                             Label("Import from Document", systemImage: "doc.text.magnifyingglass")
                         }
-                        .disabled(isHydrating || isImporting || isDocumentImporting)
+                        .disabled(channelActionsDisabled)
 
                         if let error = importError {
                             HStack(alignment: .top, spacing: 10) {
@@ -154,6 +193,7 @@ struct ChannelListView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { syncStatus }
             .blur(radius: isImporting || isDocumentImporting || viewModel.isSaving ? 3 : 0)
 
             // Keep destructive actions blocked during import and save.
@@ -195,39 +235,13 @@ struct ChannelListView: View {
         } message: {
             Text("Inserting here will shift all channels down by one slot. The channel currently at slot 30 will be lost. Continue?")
         }
-        .onAppear {
-            let controller = radioController ?? radioManager.radioController
-            viewModel.setRadioController(controller)
-            viewModel.loadChannels()
-
-            if needsRadioHydration(controller) {
-                Task {
-                    await hydrateAndReload()
-                }
-            }
-        }
+        .onAppear { bindController() }
         .onChange(of: radioManager.activeRegionIndex) {
-            // Only hydrate if this wasn't triggered by our manual switch
-            guard !isManualSwitch else {
-                isManualSwitch = false
-                return
-            }
-            
-            Task {
-                await hydrateAndReload()
-            }
+            guard switchingGroup == nil, syncTask == nil else { return }
+            viewModel.loadChannels()
+            if loadedSlots < expectedSlots { startSync() }
         }
-        .onChange(of: radioManager.isConnected) { _, isConnected in
-            if isConnected {
-                let controller = radioManager.radioController
-                viewModel.setRadioController(controller)
-                if needsRadioHydration(controller) {
-                    Task { await hydrateAndReload() }
-                }
-            } else {
-                viewModel.setRadioController(nil)
-            }
-        }
+        .onChange(of: radioManager.isConnected) { bindController() }
         .sheet(isPresented: $showRegions) {
             RegionManagementView(viewModel: viewModel)
         }
@@ -262,110 +276,71 @@ struct ChannelListView: View {
         }
     }
 
-    private func needsRadioHydration(_ controller: RadioController?) -> Bool {
-        guard let controller, controller.isConnected else { return false }
-
-        let expectedMemoryChannels = min(30, controller.deviceInfo.channelCount)
-        guard expectedMemoryChannels > 0 else { return false }
-
-        return viewModel.regularChannels.count < expectedMemoryChannels
-    }
-
-    // Helper function to hydrate and reload with loading indicator and retry logic
-    private func hydrateAndReload() async {
-        guard !isHydrating else { return }
-
-        await MainActor.run {
-            isHydrating = true
-            retryCount = 0
+    private func bindController() {
+        guard let controller, radioManager.isConnected, controller.isConnected else {
+            syncID = UUID()
+            syncTask?.cancel()
+            syncTask = nil
+            switchingGroup = nil
+            failedGroup = nil
+            syncError = nil
+            viewModel.setRadioController(nil)
+            return
         }
 
-        let backoffs = [1, 2, 4]
-        var lastError: Error?
+        viewModel.setRadioController(controller)
+        if loadedSlots < expectedSlots { startSync() }
+    }
 
-        for attempt in 0..<maxRetries {
-            await MainActor.run {
-                retryCount = attempt
+    private func startSync(switchingTo group: Int? = nil) {
+        guard let controller, controller.isConnected, syncTask == nil else { return }
+        let id = UUID()
+        syncID = id
+        syncError = nil
+        failedGroup = nil
+        retryAttempt = 1
+        switchingGroup = group
+        syncTask = Task { @MainActor in
+            defer {
+                if syncID == id {
+                    syncTask = nil
+                    switchingGroup = nil
+                }
             }
-
             do {
-                try await radioManager.radioController?.hydrateChannels(refreshRegionNames: false)
-                await MainActor.run {
-                    viewModel.loadChannels()
-                    isHydrating = false
-                    retryCount = 0
+                if let group {
+                    try await controller.setRegion(group)
+                } else {
+                    try await syncMissingChannels(from: controller)
                 }
-                return // Success - exit the function
-            } catch is CancellationError {
-                print("Hydration attempt \(attempt + 1) was cancelled")
-                // If cancelled, try to load from cache and exit
-                await MainActor.run {
-                    viewModel.loadChannels()
-                    isHydrating = false
-                    retryCount = 0
+                guard !Task.isCancelled, syncID == id, controller.isConnected else { return }
+                viewModel.loadChannels()
+                if loadedSlots < expectedSlots {
+                    syncError = "Read \(loadedSlots) of \(expectedSlots) slots. Some channels are missing."
                 }
+            } catch {
+                guard !Task.isCancelled, syncID == id, controller.isConnected else { return }
+                viewModel.loadChannels()
+                failedGroup = group
+                syncError = group == nil ? "Couldn’t sync channels. Try again." : "Couldn’t switch memory groups."
+            }
+        }
+    }
+
+    private func syncMissingChannels(from controller: RadioController) async throws {
+        for attempt in 1...maxRetries {
+            retryAttempt = attempt
+            do {
+                try await controller.hydrateChannels(refreshRegionNames: false, missingOnly: true)
                 return
             } catch {
-                lastError = error
-                print("Hydration attempt \(attempt + 1) failed: \(error)")
-
-                // If not the last attempt, wait before retrying
-                if attempt < maxRetries - 1 {
-                    let delaySeconds = backoffs[attempt]
-                    let delay = UInt64(delaySeconds) * 1_000_000_000
-                    try? await Task.sleep(nanoseconds: delay)
-                }
-            }
-        }
-
-        // All retries failed - load from cache anyway
-        await MainActor.run {
-            viewModel.loadChannels()
-            isHydrating = false
-            retryCount = 0
-            viewModel.errorMessage = "Failed to update channels after \(maxRetries) attempts: \(lastError?.localizedDescription ?? "Unknown error")"
-        }
-    }
-    
-    // Helper function to switch region and hydrate
-    private func hydrateAndSwitchRegion(to index: Int) async {
-        await MainActor.run {
-            isHydrating = true
-            retryCount = 0
-        }
-
-        do {
-            print("ChannelListView: Switching to region \(index)")
-            try await radioManager.radioController?.setRegion(index)
-            
-            await MainActor.run {
-                viewModel.loadChannels()
-                isHydrating = false
-                retryCount = 0
-                isManualSwitch = false // Reset the flag
-            }
-        } catch is CancellationError {
-            print("ChannelListView: Region switch was cancelled")
-            await MainActor.run {
-                // Still try to load channels from cache even if cancelled
-                viewModel.loadChannels()
-                isHydrating = false
-                retryCount = 0
-                isManualSwitch = false
-            }
-        } catch {
-            print("ChannelListView: Region switch failed: \(error)")
-            await MainActor.run {
-                // Try to load from cache on error
-                viewModel.loadChannels()
-                isHydrating = false
-                retryCount = 0
-                isManualSwitch = false
-                viewModel.errorMessage = "Failed to switch region: \(error.localizedDescription)"
+                try Task.checkCancellation()
+                guard controller.isConnected, attempt < maxRetries else { throw error }
+                try await Task.sleep(for: .seconds(attempt))
             }
         }
     }
-    
+
     // MARK: - CSV Import
 
     private func handleImport(result: Result<[URL], Error>) async {
