@@ -14,6 +14,9 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionWrites: [UInt8] = []
     var mismatchedChannelID: Int?
     var channelRecords = [Int: Channel]()
+    var otherBankChannelRecords: [Int: [Int: Channel]] = [:]
+    var ignoreNextRegionChannelWrite = false
+    private(set) var regionChannelWrites: [Data] = []
     var failedChannelSlots: Set<Int> = []
     var memorySlotCount: UInt8 = 2
     func selectMemorySlot(_ slot: UInt8) {
@@ -97,12 +100,29 @@ private final class RadioLinkFixture: BLEConnection {
                 response = Data([ReplyStatus.invalidParameter.rawValue])
                 break
             }
+            let region = Int(status[3] >> 6)
+            let bank = region == 0 ? channelRecords : otherBankChannelRecords[region, default: [:]]
             let channel = mismatchedChannelID.map { Channel.empty(channelID: $0) }
-                ?? channelRecords[slot] ?? .empty(channelID: slot)
+                ?? bank[slot] ?? .empty(channelID: slot)
             response = Data([0]) + ProtocolEncoder.encodeChannel(channel)
         case .writeRFCh:
             let channel = try ProtocolDecoder.decodeChannel(request.body)
             channelRecords[channel.channelID] = channel
+            response = Data([0, UInt8(channel.channelID)])
+        case .writeRegionCh:
+            guard request.body.count == 26, let region = request.body.first else {
+                response = Data([ReplyStatus.invalidParameter.rawValue])
+                break
+            }
+            regionChannelWrites.append(request.body)
+            let channel = try ProtocolDecoder.decodeChannel(Data(request.body.dropFirst()))
+            if ignoreNextRegionChannelWrite {
+                ignoreNextRegionChannelWrite = false
+            } else if region == 0 {
+                channelRecords[channel.channelID] = channel
+            } else {
+                otherBankChannelRecords[Int(region), default: [:]][channel.channelID] = channel
+            }
             response = Data([0, UInt8(channel.channelID)])
         case .setRegion:
             guard let target = request.body.first else { return }
@@ -450,6 +470,54 @@ final class SimulatorReconnectTests: XCTestCase {
         } catch {}
         XCTAssertTrue(link.regionWrites.isEmpty)
         XCTAssertEqual(manager.activeRegionIndex, 0)
+    }
+
+    func testScanHitRefusesToOverwriteAChangedSlotInAnInactiveGroup() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let reviewed = try await radio.memoryChannel(inRegion: 1, slot: 0)
+        var changed = reviewed
+        changed.name = "OTHER"
+        changed.rxFreq = 144.625
+        changed.txFreq = 144.625
+        link.otherBankChannelRecords[1] = [0: changed]
+
+        do {
+            try await radio.saveScanHit(frequencyMHz: 146.525, rxSubAudio: nil, inRegion: 1, replacing: reviewed)
+            XCTFail("A stale review must not overwrite the slot.")
+        } catch ChannelPlanError.slotChanged(0) {}
+        XCTAssertTrue(link.regionChannelWrites.isEmpty)
+        XCTAssertEqual(link.regionWrites, [1, 0, 1, 0])
+        XCTAssertEqual(radio.status.currRegion, 0)
+    }
+
+    func testScanHitRequiresReadbackAndLeavesOriginalGroupActive() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let reviewed = try await radio.memoryChannel(inRegion: 1, slot: 0)
+        link.ignoreNextRegionChannelWrite = true
+
+        do {
+            try await radio.saveScanHit(frequencyMHz: 146.525, rxSubAudio: nil, inRegion: 1, replacing: reviewed)
+            XCTFail("An acknowledgment alone must not count as a save.")
+        } catch RadioError.scanHitUnconfirmed {}
+        XCTAssertTrue(radio.channels(forRegion: 1).isEmpty)
+        XCTAssertEqual(radio.status.currRegion, 0)
+        let refreshed = try await radio.memoryChannel(inRegion: 1, slot: 0)
+        try await radio.saveScanHit(frequencyMHz: 146.525, rxSubAudio: nil, inRegion: 1, replacing: refreshed)
+
+        let saved = try XCTUnwrap(radio.channels(forRegion: 1).first)
+        XCTAssertEqual(saved.rxFreq, 146.525, accuracy: 0.000_001)
+        XCTAssertTrue(saved.txDisable)
+        XCTAssertEqual(radio.status.currRegion, 0)
+        XCTAssertEqual(link.regionWrites, [1, 0, 1, 0, 1, 0, 1, 0])
+        XCTAssertEqual(link.regionChannelWrites.count, 2)
     }
 
     func testChannelEditorSelectionPreservesBothPowerFlagsUntilPowerChanges() async throws {

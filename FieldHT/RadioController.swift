@@ -26,6 +26,7 @@ public class RadioController: ObservableObject {
     private var channelHydrationTask: (id: UUID, regionID: Int, missingOnly: Bool, task: Task<Void, Error>)?
     private let channelHydrationLock = NSLock()
     private var regionSwitchInProgress = false
+    private var accessingTemporaryMemoryGroup = false
     private var channelHydrationSuspended = false
     private var removeConnectionEventHandler: (() -> Void)?
     private var vfoRefreshTasks: [Int: Task<Void, Never>] = [:]
@@ -738,12 +739,14 @@ public class RadioController: ObservableObject {
 
             switch event {
             case .statusChanged(let status):
+                guard !self.accessingTemporaryMemoryGroup else { return }
                 currentState.status = sanitizedStatus(status, fallback: currentState.status)
                 self.state = currentState
             case .radioStatusChanged(let status):
                 self.fmRadioStatus = status
             case .channelChanged(let channel):
-                guard self.isValidChannelID(channel.channelID, deviceInfo: currentState.deviceInfo) else { return }
+                guard !self.accessingTemporaryMemoryGroup,
+                      self.isValidChannelID(channel.channelID, deviceInfo: currentState.deviceInfo) else { return }
                 self.vfoRefreshTasks.removeValue(forKey: channel.channelID)?.cancel()
                 // Update channel in the appropriate region
                 let currentRegion = currentState.status.currRegion
@@ -1225,38 +1228,64 @@ public class RadioController: ObservableObject {
 
     /// Read a single memory slot without leaving the radio in another group.
     public func memoryChannel(inRegion regionID: Int, slot: Int) async throws -> Channel {
+        try await withScanHitMemoryGroup(regionID, slot: slot) {
+            try await connection.getChannel(slot)
+        }
+    }
+
+    private func withScanHitMemoryGroup<T>(
+        _ regionID: Int, slot: Int, _ operation: () async throws -> T
+    ) async throws -> T {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard let currentState = state,
-              (0..<currentState.deviceInfo.regionCount).contains(regionID),
-              (0..<currentState.deviceInfo.channelCount).contains(slot) else {
-            throw RadioError.invalidChannelID
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+        try Task.checkCancellation()
+        guard isConnected else { throw BLEError.notConnected }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        guard (0..<deviceInfo.regionCount).contains(regionID),
+              (0..<min(30, deviceInfo.channelCount)).contains(slot) else { throw RadioError.invalidChannelID }
+        isPerformingMaintenance = true
+        defer {
+            accessingTemporaryMemoryGroup = false
+            isPerformingMaintenance = false
         }
 
-        let previousRegion = currentState.status.currRegion
-        let needsRestore = previousRegion != regionID
+        let session = frequencyModeSession
+        let initial = try await connection.getStatus()
+        guard !initial.isInTx else { throw RadioMaintenanceError.radioBusy }
+        let priorRegion = initial.currRegion
+        guard (0..<deviceInfo.regionCount).contains(priorRegion) else { throw ChannelPlanError.radioChanged }
+        let switched = priorRegion != regionID
+        accessingTemporaryMemoryGroup = switched
 
+        let result: Result<T, Error>
         do {
-            if needsRestore {
+            if switched {
                 try await connection.setRegion(regionID)
                 guard await pollStatusUntilRegionMatches(regionID)?.currRegion == regionID else {
-                    throw RadioError.connectionFailed
+                    throw RadioError.regionSwitchFailed
                 }
             }
-
-            let channel = try await connection.getChannel(slot)
-
-            if needsRestore {
-                try await connection.setRegion(previousRegion)
-                _ = await pollStatusUntilRegionMatches(previousRegion)
-            }
-
-            return channel
+            try Task.checkCancellation()
+            let value = try await operation()
+            guard try await connection.getStatus().currRegion == regionID else { throw ChannelPlanError.radioChanged }
+            result = .success(value)
         } catch {
-            if needsRestore {
-                try? await connection.setRegion(previousRegion)
-            }
-            throw error
+            result = .failure(error)
         }
+
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+        if switched {
+            if let current = try? await connection.getStatus(), current.currRegion != regionID {
+                await publishHydratedState(status: current)
+                guard current.currRegion == priorRegion else { throw ChannelPlanError.radioChanged }
+            } else if !(await restoreRegionAfterFailedSwitch(priorRegion)) {
+                setChannelHydrationSuspended(true)
+                await disconnect()
+                throw RadioError.regionSwitchFailed
+            }
+        }
+        return try result.get()
     }
 
     /// Applies the exact slots approved in a channel plan after checking the live radio.
@@ -1298,20 +1327,14 @@ public class RadioController: ObservableObject {
         objectWillChange.send()
     }
 
-    /// Save a detected receive frequency as a receive-only memory channel.
+    /// Save a reviewed receive-only channel and publish it after radio readback.
     public func saveScanHit(
         frequencyMHz: Double,
         rxSubAudio: SubAudio?,
         inRegion regionID: Int,
-        slot: Int
+        replacing previous: Channel
     ) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard let currentState = state,
-              (0..<currentState.deviceInfo.regionCount).contains(regionID),
-              (0..<currentState.deviceInfo.channelCount).contains(slot) else {
-            throw RadioError.invalidChannelID
-        }
-
+        let slot = previous.channelID
         var channel = Channel.empty(channelID: slot)
         channel.rxFreq = frequencyMHz
         channel.txFreq = frequencyMHz
@@ -1320,12 +1343,26 @@ public class RadioController: ObservableObject {
         channel.scan = true
         channel.name = String(format: "SCAN %.1f", frequencyMHz)
 
-        try await validateChannelForWrite(channel)
-        try await connection.setRegionChannel(regionID: regionID, slot: slot, channel: channel)
-
-        var regionChannels = channels[regionID] ?? [:]
-        regionChannels[slot] = channel
-        channels[regionID] = regionChannels
+        let confirmed = try await withScanHitMemoryGroup(regionID, slot: slot) {
+            try await validateChannelForWrite(channel)
+            guard !previous.fixedFreq, !previous.fixedBandwidth, !previous.fixedTxPower else {
+                throw ChannelPlanError.invalid("This channel is locked on the radio. Choose another slot.")
+            }
+            guard try await connection.getChannel(slot) == previous else {
+                throw ChannelPlanError.slotChanged(slot)
+            }
+            let status = try await connection.getStatus()
+            guard status.currRegion == regionID else { throw ChannelPlanError.radioChanged }
+            guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+            try Task.checkCancellation()
+            try await connection.setRegionChannel(regionID: regionID, slot: slot, channel: channel)
+            let readback = try await connection.getChannel(slot)
+            guard ProtocolEncoder.encodeChannel(readback) == ProtocolEncoder.encodeChannel(channel) else {
+                throw RadioError.scanHitUnconfirmed
+            }
+            return readback
+        }
+        channels[regionID, default: [:]][slot] = confirmed
         objectWillChange.send()
     }
 
@@ -1528,6 +1565,7 @@ public enum RadioError: LocalizedError {
     case dataTooLong
     case regionSwitchFailed
     case regionNameUnconfirmed
+    case scanHitUnconfirmed
     
     public var errorDescription: String? {
         switch self {
@@ -1543,6 +1581,8 @@ public enum RadioError: LocalizedError {
             return "Radio did not confirm the requested memory group."
         case .regionNameUnconfirmed:
             return "The radio returned a different memory group name."
+        case .scanHitUnconfirmed:
+            return "The radio returned different channel data after saving. Check the slot before trying again."
         }
     }
 }

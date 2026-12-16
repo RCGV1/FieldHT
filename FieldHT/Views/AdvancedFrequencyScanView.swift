@@ -1073,10 +1073,17 @@ private struct ScanHitSaveSheet: View {
 
     @State private var groupIndex = 0
     @State private var slot = 0
-    @State private var existingChannel: Channel?
+    @State private var reviewedSlot: ReviewedSlot?
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var isShowingOverwriteConfirmation = false
+
+    private struct ReviewedSlot {
+        let controller: RadioController
+        let group: Int
+        let groupName: String
+        let channel: Channel
+    }
 
     private var maximumSlot: Int {
         max(radioManager.memoryChannelCount - 1, 0)
@@ -1110,8 +1117,9 @@ private struct ScanHitSaveSheet: View {
                         }
                     }
                 }
+                .disabled(isWorking || isShowingOverwriteConfirmation)
 
-                if let existingChannel, !existingChannel.isEmptyMemorySlot {
+                if let existingChannel = reviewedSlot?.channel, !existingChannel.isEmptyMemorySlot {
                     Section {
                         LabeledContent("Existing Frequency") {
                             Text(String(format: "%.4f MHz", existingChannel.rxFreq))
@@ -1142,6 +1150,7 @@ private struct ScanHitSaveSheet: View {
                     Button("Cancel") {
                         dismiss()
                     }
+                    .disabled(isWorking)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -1160,10 +1169,14 @@ private struct ScanHitSaveSheet: View {
                 groupIndex = min(radioManager.activeRegionIndex, max(radioManager.regionNames.count - 1, 0))
             }
             .onChange(of: groupIndex) {
-                existingChannel = nil
+                reviewedSlot = nil
             }
             .onChange(of: slot) {
-                existingChannel = nil
+                reviewedSlot = nil
+            }
+            .onChange(of: radioManager.isConnected) {
+                reviewedSlot = nil
+                isShowingOverwriteConfirmation = false
             }
             .confirmationDialog(
                 "Replace Existing Channel?",
@@ -1171,27 +1184,37 @@ private struct ScanHitSaveSheet: View {
                 titleVisibility: .visible
             ) {
                 Button("Replace", role: .destructive) {
-                    saveHit()
+                    if let reviewedSlot { saveHit(replacing: reviewedSlot) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Channel \(slot + 1) in \(radioManager.regionNames[safe: groupIndex] ?? "this group") will be replaced.")
+                if let reviewedSlot {
+                    Text("Channel \(reviewedSlot.channel.channelID + 1) in \(reviewedSlot.groupName) will be replaced.")
+                }
             }
         }
     }
 
     private func checkTargetSlot() {
+        guard let controller = radioManager.radioController else { return }
+        let group = groupIndex
+        let target = slot
+        let groupName = radioManager.regionNames[safe: group] ?? "this group"
         errorMessage = nil
+        reviewedSlot = nil
         isWorking = true
 
         Task {
             do {
-                let channel = try await radioManager.memoryChannel(inRegion: groupIndex, slot: slot)
-                existingChannel = channel
+                let channel = try await radioManager.memoryChannel(inRegion: group, slot: target)
+                guard radioManager.isConnected, radioManager.radioController === controller,
+                      groupIndex == group, slot == target else { throw ChannelPlanError.radioChanged }
+                let review = ReviewedSlot(controller: controller, group: group, groupName: groupName, channel: channel)
+                reviewedSlot = review
                 isWorking = false
 
                 if channel.isEmptyMemorySlot {
-                    saveHit()
+                    saveHit(replacing: review)
                 } else {
                     isShowingOverwriteConfirmation = true
                 }
@@ -1202,7 +1225,7 @@ private struct ScanHitSaveSheet: View {
         }
     }
 
-    private func saveHit() {
+    private func saveHit(replacing review: ReviewedSlot) {
         errorMessage = nil
         isWorking = true
 
@@ -1211,12 +1234,14 @@ private struct ScanHitSaveSheet: View {
                 try await radioManager.saveScanHit(
                     frequencyMHz: hit.frequencyMHz,
                     rxSubAudio: nil,
-                    inRegion: groupIndex,
-                    slot: slot
+                    inRegion: review.group,
+                    replacing: review.channel,
+                    on: review.controller
                 )
                 dismiss()
             } catch {
                 isWorking = false
+                reviewedSlot = nil
                 errorMessage = "Unable to save this channel: \(error.localizedDescription)"
             }
         }

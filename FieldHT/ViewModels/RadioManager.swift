@@ -1307,16 +1307,19 @@ public class RadioManager: ObservableObject {
         frequencyMHz: Double,
         rxSubAudio: SubAudio?,
         inRegion regionID: Int,
-        slot: Int
+        replacing previous: Channel,
+        on expectedController: RadioController
     ) async throws {
-        guard let controller = radioController else { throw BLEError.notConnected }
+        guard let controller = radioController, controller === expectedController else {
+            throw ChannelPlanError.radioChanged
+        }
         isBusy = true
         defer { isBusy = false }
         try await controller.saveScanHit(
             frequencyMHz: frequencyMHz,
             rxSubAudio: rxSubAudio,
             inRegion: regionID,
-            slot: slot
+            replacing: previous
         )
     }
 
