@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import Foundation
 import XCTest
@@ -87,6 +88,64 @@ final class SatelliteTrackingTests: XCTestCase {
         XCTAssertFalse(viewModel.canApplyFrequencyPlan)
         viewModel.isLoadingFrequencies = false
         XCTAssertTrue(viewModel.canApplyFrequencyPlan)
+    }
+
+    func testResumedFrequencyFetchIgnoresTheCancelledResponse() async throws {
+        let firstStarted = expectation(description: "Initial catalog request")
+        let secondStarted = expectation(description: "Catalog request after returning")
+        var requests: [CheckedContinuation<[SatNogTransmitter], any Error>] = []
+        let vm = SatelliteTrackingViewModel(satnogs: SatNogDBClient(), fetchTransmitters: { id in
+            XCTAssertEqual(id, 43_017)
+            return try await withCheckedThrowingContinuation { continuation in
+                requests.append(continuation)
+                (requests.count == 1 ? firstStarted : secondStarted).fulfill()
+            }
+        })
+        let options = try JSONDecoder().decode([SatNogTransmitter].self, from: Data("""
+            [{"uuid":"new-plan","description":"FM","mode":"FM","norad_cat_id":43017,
+              "downlink_low":145960000,"uplink_low":435250000}]
+            """.utf8))
+        vm.selectedSatelliteId = 43_017
+        vm.nominalRxMHz = 0
+        vm.nominalTxMHz = 0
+        vm.retryFrequencyFetch()
+        await fulfillment(of: [firstStarted], timeout: 2)
+        vm.stop()
+        XCTAssertFalse(vm.isLoadingFrequencies)
+        vm.resumeFrequencyFetchIfNeeded()
+        await fulfillment(of: [secondStarted], timeout: 2)
+        XCTAssertTrue(vm.isLoadingFrequencies)
+        XCTAssertFalse(vm.canApplyFrequencyPlan)
+        guard requests.count == 2 else {
+            for request in requests { request.resume(returning: []) }
+            return XCTFail("Expected an initial request and a resumed request")
+        }
+        let finished = expectation(description: "Resumed catalog request finishes")
+        let loading = vm.$isLoadingFrequencies.dropFirst().filter { !$0 }.prefix(1).sink { _ in
+            finished.fulfill()
+        }
+        requests[0].resume(returning: [])
+        requests[1].resume(returning: options)
+        await fulfillment(of: [finished], timeout: 2)
+        withExtendedLifetime(loading) {}
+        XCTAssertNil(vm.frequencyErrorMessage)
+        XCTAssertEqual(vm.nominalRxMHz, 145.96, accuracy: 0.00001)
+        XCTAssertEqual(vm.nominalTxMHz, 435.25, accuracy: 0.00001)
+        XCTAssertTrue(vm.canApplyFrequencyPlan)
+    }
+
+    func testReceiveOnlyPlanShowsDownlinkCorrectionWithoutAnUplink() {
+        let vm = SatelliteTrackingViewModel()
+        vm.selectedSatelliteId = 43_017
+        vm.nominalRxMHz = 145.96
+        vm.nominalTxMHz = 0
+        vm.rangeRateMetersPerSecond = 7_500
+        vm.scheduleFreqModeParameterSync(radioManager: RadioManager(restoreSavedRadio: false))
+
+        XCTAssertNotNil(vm.dopplerRxMHz)
+        XCTAssertLessThan(vm.dopplerRxMHz ?? .infinity, vm.nominalRxMHz)
+        XCTAssertNil(vm.dopplerTxMHz)
+        XCTAssertFalse(vm.canApplyFrequencyPlan)
     }
 
     func testDopplerCorrectionSignsAndHertzAcrossSyntheticPass() throws {

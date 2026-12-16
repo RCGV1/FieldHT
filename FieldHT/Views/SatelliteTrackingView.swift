@@ -242,6 +242,7 @@ struct SatelliteTrackingView: View {
         }
         .onAppear {
             vm.requestLocationIfNeeded()
+            vm.resumeFrequencyFetchIfNeeded()
         }
         .onDisappear {
             vm.stop()
@@ -261,6 +262,8 @@ struct SatelliteTrackingView: View {
         }
         .onChange(of: vm.selectedSatelliteId) {
             pendingRecenterSatId = vm.selectedSatelliteId
+            showingFrequencyPlans = false
+            editingFrequency = nil
             vm.onSelectionChanged(radioManager: radioManager)
         }
         .onChange(of: vm.dopplerRxMHz) {
@@ -569,6 +572,8 @@ struct SatelliteTrackingView: View {
                 if let message = vm.frequencyErrorMessage, !message.isEmpty {
                     Label(message, systemImage: "exclamationmark.circle")
                         .font(.subheadline)
+                    Button("Retry Frequency Plans") { vm.retryFrequencyFetch() }
+                        .buttonStyle(.bordered)
                 }
                 if vm.selectedFrequencyOptionId == "custom" {
                     customFrequencyField(title: "RX", value: $vm.nominalRxMHz)
@@ -580,14 +585,14 @@ struct SatelliteTrackingView: View {
                         .lineLimit(3)
                 }
                 if vm.selectedFrequencyOptionId != "custom" || vm.isTracking {
-                    if selectedPlan?.rxMHz == nil {
+                    if !SatelliteTrackingViewModel.isValidNominalFrequency(vm.nominalRxMHz) {
                         Text("No downlink listed")
                             .foregroundStyle(.secondary)
                     } else {
                         frequencyRow(isReceive: true, nominal: vm.nominalRxMHz, live: vm.dopplerRxMHz)
                     }
                     Divider()
-                    if selectedPlan?.txMHz == nil {
+                    if !SatelliteTrackingViewModel.isValidNominalFrequency(vm.nominalTxMHz) {
                         Text("No uplink listed")
                             .foregroundStyle(.secondary)
                     } else {

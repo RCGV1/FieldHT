@@ -141,7 +141,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     @Published var showAllFrequencyOptions: Bool = false {
         didSet {
-            rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: false)
+            rebuildVisibleFrequencyOptions()
         }
     }
 
@@ -150,7 +150,8 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     @Published private(set) var syncRadioSatModeEnabled: Bool = true
 
     private let locationManager = CLLocationManager()
-    private let satnogs = SatNogDBClient()
+    private let satnogs: SatNogDBClient
+    private let fetchTransmitters: (Int) async throws -> [SatNogTransmitter]
     private let tleStore = TLEStore()
 
     private var favoriteNameCache: [Int: String] = [25544: "ISS"]
@@ -241,6 +242,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
     private var liveActivitySatId: Int?
 
     private var frequencyFetchTask: Task<Void, Never>?
+    private var needsFrequencyFetch = false
     private var satelliteMetaTask: Task<Void, Never>?
 
     private var allFrequencyOptions: [SatFrequencyOption] = []
@@ -289,7 +291,13 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         return df
     }()
 
-    override init() {
+    override convenience init() {
+        self.init(satnogs: SatNogDBClient())
+    }
+
+    init(satnogs: SatNogDBClient, fetchTransmitters: ((Int) async throws -> [SatNogTransmitter])? = nil) {
+        self.satnogs = satnogs
+        self.fetchTransmitters = fetchTransmitters ?? { try await satnogs.transmitters(noradId: $0) }
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
@@ -582,8 +590,15 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         if selectedSatelliteId != satId {
             if isTracking { stopTracking() }
             clearSelectedObservation()
+            cancelFrequencyFetch()
+            needsFrequencyFetch = true
+            allFrequencyOptions = []
+            frequencyErrorMessage = nil
+            selectedSatelliteDetailText = nil
+            selectedFrequencyOptionId = "custom"
             nominalRxMHz = 0
             nominalTxMHz = 0
+            rebuildVisibleFrequencyOptions()
             selectedPassTask?.cancel()
             selectedPassTask = nil
         }
@@ -598,7 +613,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         }
 
         loadSatelliteMetaFromSatNOGS(noradId: satId)
-        loadFrequencyOptionsFromSatNOGS(for: satId, name: satName, preferDefaultForNewSelection: true)
+        resumeFrequencyFetchIfNeeded()
 
         // Best-effort: fetch TLE so offline tracking can take over.
         Task { [tleStore] in
@@ -610,7 +625,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     func onFrequencyOptionChanged(radioManager: RadioManager) {
         resetRadioRetuning()
-        rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: false)
+        rebuildVisibleFrequencyOptions()
         applySelectedFrequencyOptionToNominal()
         scheduleFreqModeParameterSync(radioManager: radioManager)
     }
@@ -672,9 +687,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         nominalSyncTask?.cancel()
         nominalSyncTask = nil
 
-        frequencyFetchTask?.cancel()
-        frequencyFetchTask = nil
-        isLoadingFrequencies = false
+        cancelFrequencyFetch()
 
         satelliteMetaTask?.cancel()
         satelliteMetaTask = nil
@@ -808,20 +821,21 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     private func applyDopplerCorrection(_ rangeRate: Double?) {
         rangeRateMetersPerSecond = rangeRate
-        guard let rangeRate, nominalRxMHz.isFinite, nominalTxMHz.isFinite,
-              (0..<1073.741824).contains(nominalRxMHz), (0..<1073.741824).contains(nominalTxMHz) else {
+        guard let rangeRate, rangeRate.isFinite else {
             dopplerRxMHz = nil
             dopplerTxMHz = nil
             dopplerRxShiftHz = nil
             return
         }
 
-        let rxHz = nominalRxMHz * 1_000_000
-        let correction = Doppler.correction(nominalRxHz: rxHz, nominalTxHz: nominalTxMHz * 1_000_000,
+        let hasRX = Self.isValidNominalFrequency(nominalRxMHz)
+        let hasTX = Self.isValidNominalFrequency(nominalTxMHz)
+        let rxHz = hasRX ? nominalRxMHz * 1_000_000 : 0
+        let correction = Doppler.correction(nominalRxHz: rxHz, nominalTxHz: hasTX ? nominalTxMHz * 1_000_000 : 0,
                                             rangeRateMetersPerSecond: rangeRate)
-        dopplerRxMHz = correction.rxCorrectedHz / 1_000_000
-        dopplerTxMHz = correction.txCorrectedHz / 1_000_000
-        dopplerRxShiftHz = Int((correction.rxCorrectedHz - rxHz).rounded())
+        dopplerRxMHz = hasRX ? correction.rxCorrectedHz / 1_000_000 : nil
+        dopplerTxMHz = hasTX ? correction.txCorrectedHz / 1_000_000 : nil
+        dopplerRxShiftHz = hasRX ? Int(exactly: (correction.rxCorrectedHz - rxHz).rounded()) : nil
     }
 
     private func refreshSelected() async {
@@ -1049,32 +1063,45 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         )
     }
 
-    private func loadFrequencyOptionsFromSatNOGS(for satId: Int, name: String?, preferDefaultForNewSelection: Bool) {
+    private func cancelFrequencyFetch() {
         frequencyFetchTask?.cancel()
+        frequencyFetchTask = nil
+        isLoadingFrequencies = false
+    }
 
-        // Keep Custom available even if network fails.
-        allFrequencyOptions = []
-        rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: preferDefaultForNewSelection)
+    func retryFrequencyFetch() {
+        needsFrequencyFetch = true
+        resumeFrequencyFetchIfNeeded()
+    }
+
+    func resumeFrequencyFetchIfNeeded() {
+        guard needsFrequencyFetch, frequencyFetchTask == nil, let satId = selectedSatelliteId else { return }
+        let name = selectedSatelliteName ?? String(satId)
+        let useCatalogDefault = nominalRxMHz == 0 && nominalTxMHz == 0
         frequencyErrorMessage = nil
         isLoadingFrequencies = true
 
         frequencyFetchTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if !Task.isCancelled { self.isLoadingFrequencies = false }
+                if !Task.isCancelled {
+                    self.frequencyFetchTask = nil
+                    self.isLoadingFrequencies = false
+                }
             }
 
             do {
-                let txs = try await satnogs.transmitters(noradId: satId)
+                let txs = try await fetchTransmitters(satId)
                 try Task.checkCancellation()
+                self.needsFrequencyFetch = false
                 let options = Self.frequencyOptions(from: Self.transmittersForFrequencyOptions(txs, satNoradId: satId))
                 if options.isEmpty {
-                    self.frequencyErrorMessage = "No supported VHF/UHF frequencies for \(name ?? String(satId))"
+                    self.frequencyErrorMessage = "No supported VHF/UHF frequencies for \(name)"
                 }
 
                 self.allFrequencyOptions = options
 
-                if preferDefaultForNewSelection {
+                if useCatalogDefault {
                     if let preferredId = Self.preferredDefaultFrequencyOptionId(for: satId, options: options) {
                         self.selectedFrequencyOptionId = preferredId
                     } else {
@@ -1082,11 +1109,12 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
                     }
                 }
 
-                self.rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: false)
-
+                self.rebuildVisibleFrequencyOptions()
                 self.applySelectedFrequencyOptionToNominal()
+                self.applyDopplerCorrection(self.rangeRateMetersPerSecond)
             } catch {
                 if Task.isCancelled || Self.isCancellationLike(error) { return }
+                self.needsFrequencyFetch = false
                 self.frequencyErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
@@ -1100,6 +1128,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
             guard let self else { return }
             do {
                 let sats = try await satnogs.satellitesByNorad(noradId)
+                try Task.checkCancellation()
                 guard let sat = sats.first else { return }
 
                 var bits: [String] = []
@@ -1315,7 +1344,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         return true
     }
 
-    private func rebuildVisibleFrequencyOptions(preferDefaultForNewSelection: Bool) {
+    private func rebuildVisibleFrequencyOptions() {
         let limit = Self.defaultFrequencyOptionLimit
 
         var visible = showAllFrequencyOptions ? allFrequencyOptions : Array(allFrequencyOptions.prefix(limit))
@@ -1340,10 +1369,6 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         // Intentionally quiet: called frequently while editing.
 
-        if preferDefaultForNewSelection {
-            selectedFrequencyOptionId = visible.first?.id ?? "custom"
-            return
-        }
         if frequencyOptions.contains(where: { $0.id == selectedFrequencyOptionId }) {
             return
         }
@@ -1369,8 +1394,11 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     var canApplyFrequencyPlan: Bool {
         !isLoadingFrequencies && selectedSatelliteId != nil &&
-            (0..<1073.741824).contains(nominalRxMHz) && nominalRxMHz > 0 &&
-            (0..<1073.741824).contains(nominalTxMHz) && nominalTxMHz > 0
+            Self.isValidNominalFrequency(nominalRxMHz) && Self.isValidNominalFrequency(nominalTxMHz)
+    }
+
+    static func isValidNominalFrequency(_ frequencyMHz: Double) -> Bool {
+        frequencyMHz > 0 && frequencyMHz < 1073.741824
     }
 
     private func applySelectedFrequencyOptionToNominal() {
