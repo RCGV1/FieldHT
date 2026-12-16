@@ -47,7 +47,7 @@ struct SatelliteSearchView: View {
                 } header: {
                     Text("Quick Picks")
                 } footer: {
-                    Text("Tap a satellite to load it into the tracking deck. Use the star to save or remove favorites.")
+                    Text("Select a satellite to preview its pass and frequencies.")
                 }
             } else {
                 Section {
@@ -113,7 +113,10 @@ struct SatelliteSearchView: View {
     private func browserRow(for sat: SatelliteTrackingViewModel.SatelliteRow, detail: String) -> some View {
         HStack(spacing: 12) {
             Button {
-                vm.selectSatellite(sat.id, name: sat.name)
+                if vm.selectedSatelliteId != sat.id {
+                    vm.stopTracking()
+                    vm.selectSatellite(sat.id, name: sat.name)
+                }
                 dismiss()
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
@@ -143,6 +146,8 @@ struct SatelliteSearchView: View {
                     .background(Color.secondary.opacity(0.08), in: Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(vm.favoriteSatelliteIds.contains(sat.id)
+                                ? "Remove \(sat.name) from Favorites" : "Add \(sat.name) to Favorites")
             .disabled(vm.favoriteSatelliteIds.contains(sat.id) && sat.id == 25544)
             .opacity(vm.favoriteSatelliteIds.contains(sat.id) && sat.id == 25544 ? 0.75 : 1)
         }
@@ -158,26 +163,31 @@ struct SatelliteSearchView: View {
     }
 
     private func quickPickDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String {
-        if let pass = sat.passes?.first {
-            let date = Date(timeIntervalSince1970: TimeInterval(pass.startUTC))
-            return "\(Self.timeFormatter.string(from: date)) • max \(Int(pass.maxEl.rounded()))°"
-        }
-        if let elevation = sat.elevationDeg {
+        if let detail = passDetail(for: sat) { return detail }
+        if let elevation = sat.elevationDeg, elevation > 0 {
             return String(format: "Visible now • elevation %.0f°", elevation)
         }
-        return "Ready to load into the tracking deck."
+        return "Pass time unavailable"
     }
 
     private func resultDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String {
-        if let pass = sat.passes?.first {
-            return "\(Self.timeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(pass.startUTC)))) • max \(Int(pass.maxEl.rounded()))°"
+        passDetail(for: sat) ?? "Pass time unavailable"
+    }
+
+    private func passDetail(for sat: SatelliteTrackingViewModel.SatelliteRow) -> String? {
+        let now = Int(Date().timeIntervalSince1970)
+        guard let pass = sat.passes?.first(where: { $0.endUTC > now }) else { return nil }
+        if pass.startUTC <= now {
+            let end = Date(timeIntervalSince1970: TimeInterval(pass.endUTC))
+            return "In range now • ends \(end.formatted(date: .omitted, time: .shortened))"
         }
-        return "Tap to inspect passes, frequencies, and tracking controls."
+        let date = Date(timeIntervalSince1970: TimeInterval(pass.startUTC))
+        return "\(Self.timeFormatter.string(from: date)) • max \(Int(pass.maxEl.rounded()))°"
     }
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateStyle = .none
+        formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter
     }()

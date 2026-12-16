@@ -74,8 +74,8 @@ final class AdvancedFrequencyScanStore: ObservableObject {
             autoContinue = saved.autoContinue ?? saved.pauseOnSignal ?? false
             hits = Array((saved.hits ?? []).prefix(Self.maxRecentHits))
         } else {
-            startMHz = 136
-            endMHz = 520
+            startMHz = 144
+            endMHz = 148
             currentMHz = 146.520
             scanStepKHz = 12.5
             fineTuningStepKHz = 0.5
@@ -133,11 +133,6 @@ final class AdvancedFrequencyScanStore: ObservableObject {
         return current
     }
 
-    static func isNewSweepHit(_ frequency: Double, after previous: Double?, direction: Int, stepKHz: Double) -> Bool {
-        guard let previous else { return true }
-        return (frequency - previous) * Double(direction) >= stepKHz / 2_000
-    }
-
     static func canContinueSweep(
         from frequency: Double, lower: Double, upper: Double, direction: Int, stepKHz: Double
     ) -> Bool {
@@ -162,15 +157,9 @@ final class AdvancedFrequencyScanStore: ObservableObject {
         persist()
     }
 
-    func constrain(to ranges: [FrequencyRange]) {
-        guard !ranges.isEmpty else { return }
-        guard !ranges.contains(where: { $0.contains(startMHz) && $0.contains(endMHz) }) else { return }
-
-        if let currentRange = ranges.first(where: { $0.contains(currentMHz) }) {
-            applySupportedRange(currentRange)
-        } else if let firstRange = ranges.first {
-            applySupportedRange(firstRange)
-        }
+    static func supportsSweep(from lower: Double, to upper: Double, in ranges: [FrequencyRange]) -> Bool {
+        lower.isFinite && upper.isFinite && lower > 0 && upper > lower && upper < 1073.741824 &&
+            (ranges.isEmpty || ranges.contains { $0.contains(lower) && $0.contains(upper) })
     }
 
     func recordHit(frequencyMHz: Double) {
@@ -235,6 +224,29 @@ private enum ScanOperationState: Equatable {
         case .unconfirmed: "Scan status unavailable"
         case .stopping: "Stopping"
         }
+    }
+}
+
+struct ScanSignalGate {
+    private var lastHit: Double?
+    private var waitingForClear: Bool
+
+    init(resumingFrom hit: Double? = nil) {
+        lastHit = hit
+        waitingForClear = hit != nil
+    }
+
+    mutating func accept(frequency: Double, tuned: Bool, direction: Int, stepKHz: Double) -> Bool {
+        // Stock v147 can keep reporting a tuned signal after advancing to a new frequency.
+        let advanced = lastHit.map { (frequency - $0) * Double(direction) >= stepKHz / 2_000 } ?? true
+        if !tuned {
+            if advanced { waitingForClear = false }
+            return false
+        }
+        guard advanced, !waitingForClear else { return false }
+        lastHit = frequency
+        waitingForClear = true
+        return true
     }
 }
 
@@ -356,11 +368,9 @@ struct AdvancedFrequencyScanView: View {
             ScanHitSaveSheet(hit: hit)
                 .environmentObject(radioManager)
         }
-        .onAppear(perform: loadSupportedRanges)
+        .task(id: radioManager.isConnected) { await loadSupportedRanges() }
         .onChange(of: radioManager.isConnected) { _, isConnected in
-            if isConnected {
-                loadSupportedRanges()
-            } else {
+            if !isConnected {
                 supportedReceiveRanges = []
                 if operation != .idle {
                     let direction = operation.direction
@@ -609,17 +619,34 @@ struct AdvancedFrequencyScanView: View {
 
     private func startRapidScan(direction: Int) {
         guard radioManager.isConnected, !radioManager.isBusy, !isStopping else { return }
-        guard supportedReceiveRanges.isEmpty || supportedReceiveRanges.contains(where: {
-            $0.contains(scanStore.startMHz) && $0.contains(scanStore.endMHz)
-        }) else {
+        guard AdvancedFrequencyScanStore.supportsSweep(
+            from: scanStore.startMHz, to: scanStore.endMHz, in: supportedReceiveRanges
+        ) else {
             scanError = "Choose a receive range supported by this radio before scanning."
+            isShowingSetup = true
+            return
+        }
+
+        guard AdvancedFrequencyScanStore.canContinueSweep(
+            from: scanStore.startMHz, lower: scanStore.startMHz, upper: scanStore.endMHz,
+            direction: 1, stepKHz: scanStore.scanStepKHz
+        ) else {
+            scanError = "Choose a smaller scan step or a wider range."
             isShowingSetup = true
             return
         }
 
         scanError = nil
         scanNotice = nil
+        let heldFrequency = isHeld ? scanStore.currentMHz : nil
         scanStore.prepareForScan(direction: direction)
+        if !AdvancedFrequencyScanStore.canContinueSweep(
+            from: scanStore.currentMHz, lower: scanStore.startMHz, upper: scanStore.endMHz,
+            direction: direction, stepKHz: scanStore.scanStepKHz
+        ) {
+            scanStore.setCurrentMHz(direction > 0 ? scanStore.startMHz : scanStore.endMHz)
+        }
+        let resumingFrom = heldFrequency == scanStore.currentMHz ? heldFrequency : nil
         cancelMonitoring()
         operation = .scanning(direction: direction)
         let mode: FrequencyMode = direction > 0 ? .scanUp : .scanDown
@@ -633,7 +660,7 @@ struct AdvancedFrequencyScanView: View {
                 let sentAt = ContinuousClock.now
                 lastFrequencyScanNotificationAt = .now
                 try await sendFrequencyMode(mode)
-                try await monitorNativeScan(direction: direction, mode: mode, sentAt: sentAt)
+                try await monitorNativeScan(direction: direction, mode: mode, sentAt: sentAt, resumingFrom: resumingFrom)
             } catch is CancellationError {
                 return
             } catch {
@@ -734,10 +761,10 @@ struct AdvancedFrequencyScanView: View {
     }
 
     private func monitorNativeScan(
-        direction: Int, mode: FrequencyMode, sentAt: ContinuousClock.Instant
+        direction: Int, mode: FrequencyMode, sentAt: ContinuousClock.Instant, resumingFrom: Double?
     ) async throws {
         var start = NativeScanStart(mode: mode, sentAt: sentAt)
-        var lastContinuedHit: Double?
+        var signal = ScanSignalGate(resumingFrom: resumingFrom)
         while !Task.isCancelled && isScanning {
             try await Task.sleep(nanoseconds: 100_000_000)
             guard let status = try await nextFrequencyScanStatus() else { continue }
@@ -760,7 +787,6 @@ struct AdvancedFrequencyScanView: View {
                 }
                 updateLiveStatus(confirmedStatus)
                 if confirmedStatus.isTuned {
-                    scanStore.recordHit(frequencyMHz: confirmedStatus.rxMHz)
                     operation = .held(direction: direction)
                     startHeldMonitoring(direction: direction)
                 } else {
@@ -772,9 +798,12 @@ struct AdvancedFrequencyScanView: View {
                 break
             }
 
+            let isInRange = (scanStore.startMHz...scanStore.endMHz).contains(status.rxMHz)
+            let isNewHit = isInRange && signal.accept(frequency: status.rxMHz, tuned: status.isTuned,
+                                                       direction: direction, stepKHz: scanStore.scanStepKHz)
             if hasReachedScanBoundary(status, direction: direction) {
                 updateLiveStatus(status)
-                if status.isTuned, (scanStore.startMHz...scanStore.endMHz).contains(status.rxMHz) {
+                if isNewHit {
                     scanStore.recordHit(frequencyMHz: status.rxMHz)
                 }
                 try await stopAtScanBoundary(direction: direction)
@@ -783,14 +812,10 @@ struct AdvancedFrequencyScanView: View {
 
             updateLiveStatus(status)
 
-            guard status.isTuned, (scanStore.startMHz...scanStore.endMHz).contains(status.rxMHz) else { continue }
-            guard AdvancedFrequencyScanStore.isNewSweepHit(
-                status.rxMHz, after: lastContinuedHit, direction: direction, stepKHz: scanStore.scanStepKHz
-            ) else { continue }
+            guard isNewHit else { continue }
             scanStore.recordHit(frequencyMHz: status.rxMHz)
 
             if scanStore.autoContinue {
-                lastContinuedHit = status.rxMHz
                 guard AdvancedFrequencyScanStore.canContinueSweep(
                     from: status.rxMHz, lower: scanStore.startMHz, upper: scanStore.endMHz,
                     direction: direction, stepKHz: scanStore.scanStepKHz
@@ -848,10 +873,6 @@ struct AdvancedFrequencyScanView: View {
             }
             updateLiveStatus(status)
 
-            if status.isTuned {
-                scanStore.recordHit(frequencyMHz: status.rxMHz)
-            }
-
             if status.mode == .off {
                 operation = .idle
                 heldMonitoringTask = nil
@@ -889,18 +910,14 @@ struct AdvancedFrequencyScanView: View {
         scanMonitoringTask = nil
     }
 
-    private func loadSupportedRanges() {
+    private func loadSupportedRanges() async {
         guard radioManager.isConnected else { return }
-
-        Task { @MainActor in
-            do {
-                let ranges = try await radioManager.getFrequencyRanges().receiveFMRanges
-                supportedReceiveRanges = ranges
-                if operation == .idle { scanStore.constrain(to: ranges) }
-            } catch {
-                // Older firmware can omit command 39; manual band-plan entry remains available.
-                supportedReceiveRanges = []
-            }
+        do {
+            let ranges = try await radioManager.getFrequencyRanges().receiveFMRanges
+            if !Task.isCancelled { supportedReceiveRanges = ranges }
+        } catch {
+            // Older firmware can omit command 39; manual band-plan entry remains available.
+            if !Task.isCancelled { supportedReceiveRanges = [] }
         }
     }
 
@@ -986,7 +1003,6 @@ private struct AdvancedScanSetupView: View {
                     ForEach(AdvancedFrequencyScanStore.bandPresets) { preset in
                         Button {
                             store.applyPreset(preset)
-                            store.constrain(to: supportedReceiveRanges)
                         } label: {
                             HStack {
                                 Text(preset.name)
@@ -1001,11 +1017,14 @@ private struct AdvancedScanSetupView: View {
                                 .foregroundStyle(.secondary)
                             }
                         }
+                        .disabled(!AdvancedFrequencyScanStore.supportsSweep(
+                            from: preset.startMHz, to: preset.endMHz, in: supportedReceiveRanges
+                        ))
                     }
                 } header: {
                     Text("Band Presets")
                 } footer: {
-                    Text("Presets change the range and scan step. Confirm your local band plan before transmitting.")
+                    Text("Presets outside a continuous receive range reported by the radio are disabled.")
                 }
 
                 Section("Steps") {

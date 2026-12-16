@@ -1,0 +1,76 @@
+import CoreLocation
+import Foundation
+import XCTest
+@testable import FieldHT
+
+@MainActor
+final class SatelliteTrackingTests: XCTestCase {
+    func testDopplerCorrectionSignsAndHertzAcrossSyntheticPass() throws {
+        let samples: [(Double, Int, Int)] = [
+            (-7_500, 435_010_883, 144_996_372),
+            (0, 435_000_000, 145_000_000),
+            (7_500, 434_989_117, 145_003_628)
+        ]
+        for (expectedRate, expectedRX, expectedTX) in samples {
+            let positions = (0..<3).map { second in
+                OfflineSatPosition(latDeg: 0, lonDeg: 0, altKm: 500, azDeg: 0, elDeg: 0,
+                                   slantRangeKm: 1_000 + expectedRate * Double(second - 1) / 1_000,
+                                   timestamp: 1_000 + second)
+            }
+            let rate = try XCTUnwrap(Doppler.estimateRangeRateMetersPerSecond(positions: positions))
+            XCTAssertEqual(rate, expectedRate, accuracy: 0.0001)
+            let result = Doppler.correction(nominalRxHz: 435_000_000, nominalTxHz: 145_000_000,
+                                            rangeRateMetersPerSecond: rate)
+            XCTAssertEqual(Int(result.rxCorrectedHz.rounded()), expectedRX)
+            XCTAssertEqual(Int(result.txCorrectedHz.rounded()), expectedTX)
+        }
+    }
+
+    func testRangeRateIsCenteredOnDisplayedSample() throws {
+        let positions = [1_008.0, 1_000.0, 1_008.0].enumerated().map { second, range in
+            OfflineSatPosition(latDeg: 0, lonDeg: 0, altKm: 500, azDeg: 0, elDeg: 0,
+                               slantRangeKm: range, timestamp: 1_000 + second)
+        }
+        let rate = try XCTUnwrap(Doppler.estimateRangeRateMetersPerSecond(positions: positions))
+        XCTAssertEqual(rate, 0, accuracy: 0.0001)
+    }
+
+    func testFixedEpochISSPositionsAndPassPeaksFollowRequestedTime() async throws {
+        let dayOne = try XCTUnwrap(ISO8601DateFormatter().date(from: "2018-01-01T00:00:00Z"))
+        let epoch = dayOne.addingTimeInterval((39.95265046 - 1) * 86_400)
+        let record = TLERecord(noradId: 25_544, name: "ISS (ZARYA)",
+                               line1: "1 25544U 98067A   18039.95265046  .00001678  00000-0  32659-4 0  9999",
+                               line2: "2 25544  51.6426 297.9871 0003401  86.7895 100.1959 15.54072469 98577",
+                               fetchedAtUnix: epoch.timeIntervalSince1970)
+        let seed = try OfflineTLEPropagator.positions(tle: record, observer: CLLocation(latitude: 0, longitude: 0),
+                                                       start: epoch, seconds: 1)[0]
+        let observer = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: seed.latDeg, longitude: seed.lonDeg),
+            altitude: -20, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: epoch
+        )
+        let lead = epoch.addingTimeInterval(-300)
+        let early = try OfflineTLEPropagator.positions(tle: record, observer: observer, start: lead, seconds: 1)[0]
+        let peak = try OfflineTLEPropagator.positionsSampled(tle: record, observer: observer, start: epoch,
+                                                            seconds: 1, stepSeconds: 1)[0]
+        XCTAssertEqual(peak.timestamp - early.timestamp, 300)
+        XCTAssertGreaterThan(peak.elDeg, 89)
+        XCTAssertLessThan(early.elDeg, 20)
+        XCTAssertGreaterThan(peak.slantRangeKm, 350)
+        XCTAssertLessThan(peak.slantRangeKm, 500)
+
+        let overhead = try await SatPassPredictor.nextPass(tle: record, observer: observer, days: 1,
+                                                            minElevation: 5, start: lead)
+        let pass = try XCTUnwrap(overhead)
+        XCTAssertGreaterThan(pass.maxEl, 89)
+        XCTAssertLessThanOrEqual(abs(pass.maxUTC - Int(epoch.timeIntervalSince1970)), 10)
+        XCTAssertLessThan(pass.startUTC, pass.maxUTC)
+        XCTAssertGreaterThan(pass.endUTC, pass.maxUTC)
+
+        let later = try await SatPassPredictor.nextPass(tle: record, observer: observer, days: 1,
+                                                        minElevation: 5, start: epoch.addingTimeInterval(1_200))
+        let followingPass = try XCTUnwrap(later)
+        XCTAssertLessThan(followingPass.maxEl, pass.maxEl)
+        XCTAssertGreaterThanOrEqual(followingPass.maxUTC, followingPass.startUTC)
+        XCTAssertLessThan(followingPass.maxUTC, followingPass.endUTC)
+    }
+}

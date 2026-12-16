@@ -11,6 +11,9 @@ public class RadioController: ObservableObject {
     }
 
     private let connection: CommandConnection
+    private let frequencyModePermit = AsyncSemaphore(value: 1)
+    private var frequencyModeSession = UUID()
+    private var ownedSatelliteMode: (id: UUID, rxHz: UInt32, txHz: UInt32)?
     
     @Published public private(set) var state: RadioState?
     @Published public private(set) var frequencyScanStatus: FrequencyModeStatus?
@@ -297,6 +300,7 @@ public class RadioController: ObservableObject {
     
     /// Connect to the radio
     public func connect() async throws {
+        resetFrequencyModeSession()
         do {
             try await connection.connect()
             setChannelHydrationSuspended(false)
@@ -310,6 +314,7 @@ public class RadioController: ObservableObject {
     
     /// Disconnect from the radio
     public func disconnect() async {
+        resetFrequencyModeSession()
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
         cancelChannelHydration()
@@ -325,6 +330,7 @@ public class RadioController: ObservableObject {
     }
 
     public func handleTransportDidDisconnect() {
+        resetFrequencyModeSession()
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
         cancelChannelHydration()
@@ -945,18 +951,32 @@ public class RadioController: ObservableObject {
 
     // MARK: - Frequency mode
 
+    private func resetFrequencyModeSession() {
+        frequencyModeSession = UUID()
+        ownedSatelliteMode = nil
+    }
+
     public func setFreqModeParameters(
         rxMHz: Double,
         txMHz: Double,
         rxSubAudio: SubAudio? = nil,
-        txSubAudio: SubAudio? = nil
+        txSubAudio: SubAudio? = nil,
+        satelliteOwner: UUID? = nil
     ) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
         guard rxMHz.isFinite, txMHz.isFinite, (0..<1073.741824).contains(rxMHz), (0..<1073.741824).contains(txMHz) else {
             throw ProtocolError.decodeError("Invalid VFO frequency")
         }
-        let rxHzX = UInt32(max(0, Int((rxMHz * 1_000_000.0).rounded())))
-        let txHzX = UInt32(max(0, Int((txMHz * 1_000_000.0).rounded())))
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+
+        let rxHzX = UInt32((rxMHz * 1_000_000.0).rounded())
+        let txHzX = UInt32((txMHz * 1_000_000.0).rounded())
+        if ownedSatelliteMode?.id != satelliteOwner { ownedSatelliteMode = nil }
         try await connection.setFreqModeParameters(
             rxFreqHzX: rxHzX,
             txFreqHzX: txHzX,
@@ -966,7 +986,34 @@ public class RadioController: ObservableObject {
             extendedParameter: 0x61A8,
             includeExtendedParameters: supportsExtendedFrequencyModeParameters
         )
+        if session == frequencyModeSession {
+            ownedSatelliteMode = satelliteOwner.map { ($0, rxHzX, txHzX) }
+        }
         if !supportsFrequencyScanStatusNotifications { _ = try await connection.getFreqModeStatus() }
+    }
+
+    /// Leave native satellite mode only if the previous command still matches this tracking session.
+    func leaveOwnedSatelliteMode(owner: UUID) async throws {
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance,
+              let owned = ownedSatelliteMode, owned.id == owner, !status.isInTx else { return }
+        ownedSatelliteMode = nil
+
+        guard !(try await connection.getStatus()).isInTx else { return }
+        let mode = try await connection.getFreqModeStatus()
+        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance, !status.isInTx,
+              mode.mode == .satellite, Int((mode.rxMHz * 1_000_000).rounded()) == Int(owned.rxHz),
+              Int((mode.txMHz * 1_000_000).rounded()) == Int(owned.txHz) else { return }
+        try Task.checkCancellation()
+        try await connection.setFreqModeParameters(
+            rxFreqHzX: owned.rxHz, txFreqHzX: owned.txHz,
+            rxSubAudio: mode.rxSubAudio, txSubAudio: mode.txSubAudio,
+            mode: .off, step: mode.step,
+            includeExtendedParameters: supportsExtendedFrequencyModeParameters
+        )
     }
 
     public func setFrequencyScan(
@@ -976,8 +1023,14 @@ public class RadioController: ObservableObject {
         rxSubAudio: SubAudio?,
         txSubAudio: SubAudio?
     ) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
         guard frequencyMHz.isFinite, (0..<1073.741824).contains(frequencyMHz) else { throw ProtocolError.decodeError("Invalid scan frequency") }
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        ownedSatelliteMode = nil
         let frequencyHz = UInt32(max(0, Int((frequencyMHz * 1_000_000.0).rounded())))
         do {
             try await connection.setFreqModeParameters(

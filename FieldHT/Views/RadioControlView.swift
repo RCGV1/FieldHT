@@ -11,6 +11,7 @@ struct RadioControlView: View {
     @EnvironmentObject var radioManager: RadioManager
     @EnvironmentObject private var radioControlLayout: RadioControlLayoutStore
     @State private var localSquelchLevel: Int = 0
+    @State private var showingSatellitePlanner = false
     @StateObject private var viewModel = ChannelViewModel()
 
 
@@ -264,9 +265,8 @@ struct RadioControlView: View {
         case .signalMeter:
             rssiGaugeSection
         case .satellite:
-            NavigationLink {
-                SatelliteTrackingView()
-                    .environmentObject(radioManager)
+            Button {
+                showingSatellitePlanner = true
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -361,11 +361,15 @@ struct RadioControlView: View {
                     .ignoresSafeArea()
                 )
             } else {
-                NotConnectedView()
+                NotConnectedView(openSatellitePlanner: { showingSatellitePlanner = true })
             }
         }
         .navigationTitle("Radio Control")
         .disabled(radioManager.isBusy)
+        .navigationDestination(isPresented: $showingSatellitePlanner) {
+            SatelliteTrackingView()
+                .environmentObject(radioManager)
+        }
         .onAppear {
             localSquelchLevel = radioManager.squelchLevel
             viewModel.setRadioController(radioManager.radioController)

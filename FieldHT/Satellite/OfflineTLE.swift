@@ -5,7 +5,7 @@ import CoreLocation
 import SatelliteKit
 #endif
 
-struct TLERecord: Codable, Equatable {
+struct TLERecord: Codable, Equatable, Sendable {
     let noradId: Int
     let name: String
     let line1: String
@@ -123,6 +123,7 @@ actor TLEStore {
     private let client: TLEClient
     private var cache: Cache
     private var inFlight: [Int: Task<Void, Never>] = [:]
+    private var lastAttemptByNoradId: [Int: Double] = [:]
 
     init(client: TLEClient = TLEClient()) {
         self.client = client
@@ -142,7 +143,9 @@ actor TLEStore {
     func ensureFresh(noradId: Int, fallbackName: String? = nil, nowUnix: Double = Date().timeIntervalSince1970) {
         if cachedFreshRecord(noradId: noradId, nowUnix: nowUnix) != nil { return }
         if inFlight[noradId] != nil { return }
+        if let lastAttempt = lastAttemptByNoradId[noradId], nowUnix - lastAttempt < 60 { return }
 
+        lastAttemptByNoradId[noradId] = nowUnix
         inFlight[noradId] = Task {
             await self.fetchAndStore(noradId: noradId, fallbackName: fallbackName)
         }
@@ -188,6 +191,7 @@ struct OfflineSatPosition: Equatable {
     let altKm: Double
     let azDeg: Double
     let elDeg: Double
+    let slantRangeKm: Double
     let timestamp: Int
 }
 
@@ -201,45 +205,9 @@ enum OfflineTLEPropagator {
         start: Date,
         seconds: Int
     ) throws -> [OfflineSatPosition] {
-#if canImport(SatelliteKit)
-        let obs = LatLonAlt(
-            observer.coordinate.latitude,
-            observer.coordinate.longitude,
-            observer.altitude / 1000.0
-        )
-
-        let elements = try Elements(tle.name, tle.line1, tle.line2)
-        let sat = Satellite(withTLE: elements)
-        let baseMins = sat.minsAfterEpoch
-
-        let clamped = max(1, min(300, seconds))
-        var out: [OfflineSatPosition] = []
-        out.reserveCapacity(clamped)
-
-        for i in 0..<clamped {
-            let t = start.addingTimeInterval(TimeInterval(i))
-            let mins = baseMins + (Double(i) / 60.0)
-
-            let geo = try sat.geoPosition(minsAfterEpoch: mins)
-            let top = try sat.topPosition(minsAfterEpoch: mins, observer: obs)
-
-            var lon = geo.lon
-            if lon > 180.0 { lon -= 360.0 }
-
-            out.append(OfflineSatPosition(
-                latDeg: geo.lat,
-                lonDeg: lon,
-                altKm: geo.alt,
-                azDeg: top.azim,
-                elDeg: top.elev,
-                timestamp: Int(t.timeIntervalSince1970)
-            ))
-        }
-
-        return out
-#else
-        throw TLEClientError.sgp4Unavailable
-#endif
+        let count = max(1, min(300, seconds))
+        return Array(try positionsSampled(tle: tle, observer: observer, start: start,
+                                          seconds: count - 1, stepSeconds: 1).prefix(count))
     }
 
     nonisolated static func positionsSampled(
@@ -258,7 +226,7 @@ enum OfflineTLEPropagator {
 
         let elements = try Elements(tle.name, tle.line1, tle.line2)
         let sat = Satellite(withTLE: elements)
-        let baseMins = sat.minsAfterEpoch
+        let baseMins = start.timeIntervalSince(Date(ds1950: sat.t₀Days1950)) / 60
 
         let clampedSeconds = max(1, min(6 * 3600, seconds))
         let step = max(1, min(60, stepSeconds))
@@ -287,6 +255,7 @@ enum OfflineTLEPropagator {
                 altKm: geo.alt,
                 azDeg: top.azim,
                 elDeg: top.elev,
+                slantRangeKm: top.dist,
                 timestamp: Int(t.timeIntervalSince1970)
             ))
         }

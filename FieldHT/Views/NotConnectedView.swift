@@ -10,6 +10,7 @@ import SwiftUI
 
 struct NotConnectedView: View {
     @EnvironmentObject private var radioManager: RadioManager
+    var openSatellitePlanner: (() -> Void)? = nil
 
     private struct Feature: Identifiable {
         let id = UUID()
@@ -44,6 +45,10 @@ struct NotConnectedView: View {
         ScrollView {
             VStack(spacing: 28) {
                 heroSection
+                if let openSatellitePlanner {
+                    Button("Plan Satellite Passes", systemImage: "satellite", action: openSatellitePlanner)
+                        .buttonStyle(.bordered)
+                }
                 if radioManager.isConnecting || radioManager.isAutoReconnecting {
                     VStack(spacing: 12) {
                         ProgressView(radioManager.isAutoReconnecting ? "Reconnecting to saved radio..." : "Connecting to radio...")
@@ -87,7 +92,7 @@ struct NotConnectedView: View {
                 Text("FieldHT")
                     .font(.largeTitle.bold())
 
-                Text("Full radio control over Bluetooth.\nConnect your UV-PRO to unlock everything below.")
+                Text("Full radio control over Bluetooth.\nConnect your UV-PRO for radio controls.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

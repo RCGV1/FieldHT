@@ -27,6 +27,7 @@ private final class RadioLinkFixture: BLEConnection {
     var dropNextFrequencyModeAcknowledgment = false
     var recordedFrequencyModeReplies: [Data] = []
     private(set) var frequencyModeBodies: [Data] = []
+    private(set) var satelliteInfoBodies: [Data] = []
     private var frequencyMode: FrequencyMode = .off
     private var previousFrequencyMode: FrequencyMode?
     private var frequencyModeBody: Data?
@@ -65,6 +66,10 @@ private final class RadioLinkFixture: BLEConnection {
             body: Data([EventType.htStatusChanged.rawValue]) + status
         )
         delegate?.connection(self, didReceiveData: event)
+    }
+
+    func setRadioTransmitting(_ enabled: Bool) {
+        if enabled { status[0] |= 0x40 } else { status[0] &= ~0x40 }
     }
 
     override func send(_ data: Data) throws {
@@ -122,6 +127,9 @@ private final class RadioLinkFixture: BLEConnection {
                 dropNextFrequencyModeAcknowledgment = false
                 return
             }
+            response = Data([0])
+        case .satModeSetInfo:
+            satelliteInfoBodies.append(request.body)
             response = Data([0])
         case .freqModeGetStatus:
             if !recordedFrequencyModeReplies.isEmpty {
@@ -634,19 +642,67 @@ final class SimulatorReconnectTests: XCTestCase {
         XCTAssertTrue(link.recordedFrequencyModeReplies.isEmpty)
     }
 
-    func testAutoContinueIgnoresRepeatedStatusFromPreviousHit() {
+    func testAutoContinueWaitsForClearBeforeAcceptingANewHit() {
         for direction in [-1, 1] {
-            let hit = 146.52
-            func accepts(_ frequency: Double, after previous: Double?) -> Bool {
-                AdvancedFrequencyScanStore.isNewSweepHit(
-                    frequency, after: previous, direction: direction, stepKHz: 12.5
-                )
-            }
-            XCTAssertTrue(accepts(hit, after: nil))
-            XCTAssertFalse(accepts(hit, after: hit))
-            XCTAssertFalse(accepts(hit + Double(direction) * 0.000_01, after: hit))
-            XCTAssertFalse(accepts(hit - Double(direction) * 0.0125, after: hit))
-            XCTAssertTrue(accepts(hit + Double(direction) * 0.0125, after: hit))
+            let hit = 146.5325
+            let next = hit + Double(direction) * 0.0125
+            let later = next + Double(direction) * 0.0125
+            var gate = ScanSignalGate()
+            XCTAssertTrue(gate.accept(frequency: hit, tuned: true, direction: direction, stepKHz: 12.5))
+            XCTAssertFalse(gate.accept(frequency: hit, tuned: true, direction: direction, stepKHz: 12.5))
+            XCTAssertFalse(gate.accept(frequency: hit, tuned: false, direction: direction, stepKHz: 12.5))
+            // The stock VM reported this at 146.545 MHz after the carrier had dropped.
+            XCTAssertFalse(gate.accept(frequency: next, tuned: true, direction: direction, stepKHz: 12.5))
+            XCTAssertFalse(gate.accept(frequency: next, tuned: false, direction: direction, stepKHz: 12.5))
+            XCTAssertTrue(gate.accept(frequency: later, tuned: true, direction: direction, stepKHz: 12.5))
+        }
+
+        var resumed = ScanSignalGate(resumingFrom: 146.5325)
+        XCTAssertFalse(resumed.accept(frequency: 146.545, tuned: true, direction: 1, stepKHz: 12.5))
+    }
+
+    func testSweepValidationRejectsGapsAndOutOfOrderLimits() {
+        let bands = [
+            FrequencyRange(lowerMHz: 136, upperMHz: 174, direction: .receive, modulation: .fm),
+            FrequencyRange(lowerMHz: 400, upperMHz: 520, direction: .receive, modulation: .fm)
+        ]
+        XCTAssertTrue(AdvancedFrequencyScanStore.supportsSweep(from: 144, to: 148, in: bands))
+        XCTAssertTrue(AdvancedFrequencyScanStore.supportsSweep(from: 420, to: 450, in: bands))
+        XCTAssertFalse(AdvancedFrequencyScanStore.supportsSweep(from: 136, to: 520, in: bands))
+        XCTAssertFalse(AdvancedFrequencyScanStore.supportsSweep(from: 148, to: 144, in: []))
+        XCTAssertFalse(AdvancedFrequencyScanStore.supportsSweep(from: 144, to: 1800, in: []))
+        XCTAssertFalse(AdvancedFrequencyScanStore.canContinueSweep(
+            from: 146.52, lower: 146.52, upper: 146.525, direction: 1, stepKHz: 12.5
+        ))
+    }
+
+    func testSimulatedSatellitePassMatchesStockV147CommandBytesAndReadback() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        defer { Task { await radio.disconnect() } }
+
+        let cases: [(rxHz: Int, txHz: Int, range: Double, azimuth: Double, elevation: Double, mode: String, info: String)] = [
+            (145_803_404, 145_986_591, 1600, 45, 10, "08b0c88c08b3941f000000000a0061a8", "4649454c444854205041535300000000000000003e8001c20d4c00641068"),
+            (145_800_000, 145_990_000, 420, 130, 80, "08b0bb4008b3a170000000000a0061a8", "4649454c4448542050415353000000000000000010680514000003201068"),
+            (145_796_596, 145_993_409, 1600, 230, 10, "08b0adf408b3aec1000000000a0061a8", "4649454c444854205041535300000000000000003e8008fcf2b400641068")
+        ]
+        func hex(_ data: Data?) -> String? {
+            data?.map { String(format: "%02x", $0) }.joined()
+        }
+        for sample in cases {
+            try await radio.setFreqModeParameters(rxMHz: Double(sample.rxHz) / 1_000_000,
+                                                  txMHz: Double(sample.txHz) / 1_000_000)
+            try await radio.setSatModeInfo(name: "FIELDHT PASS", rangeKm: sample.range,
+                                           dopplerShiftHz: sample.rxHz - 145_800_000, azimuthDeg: sample.azimuth,
+                                           elevationDeg: sample.elevation, altitudeKm: 420)
+            XCTAssertEqual(hex(link.frequencyModeBodies.last), sample.mode)
+            XCTAssertEqual(hex(link.satelliteInfoBodies.last), sample.info)
+            _ = try await radio.getFrequencyScanStatus()
+            let readback = try await radio.getFrequencyScanStatus()
+            XCTAssertEqual(readback.mode, .satellite)
+            XCTAssertEqual(readback.rxMHz * 1_000_000, Double(sample.rxHz), accuracy: 0.001)
+            XCTAssertEqual(readback.txMHz * 1_000_000, Double(sample.txHz), accuracy: 0.001)
         }
     }
 
@@ -684,6 +740,51 @@ final class SimulatorReconnectTests: XCTestCase {
             _ = try await command.getChannel(0)
             XCTFail("A reply for slot 1 must never satisfy a slot 0 request.")
         } catch ProtocolError.invalidReply {}
+    }
+
+    func testSatelliteModeExitRequiresOwnershipAndPreservesSplit() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        defer { Task { await radio.disconnect() } }
+        let owner = UUID()
+        try await radio.setFreqModeParameters(rxMHz: 145.8, txMHz: 145.99, satelliteOwner: owner)
+        _ = try await radio.getFrequencyScanStatus()
+        try await radio.leaveOwnedSatelliteMode(owner: UUID())
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite])
+        try await radio.leaveOwnedSatelliteMode(owner: owner)
+
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite, .off])
+        let body = try XCTUnwrap(link.frequencyModeBodies.last)
+        let exit = try ProtocolDecoder.decodeFrequencyModeStatus(body)
+        XCTAssertEqual(exit.rxMHz, 145.8, accuracy: 0.000_001)
+        XCTAssertEqual(exit.txMHz, 145.99, accuracy: 0.000_001)
+    }
+
+    func testOwnedSatelliteExitLeavesTransmitAndNewModesAlone() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        defer { Task { await radio.disconnect() } }
+        let owner = UUID()
+
+        try await radio.setFreqModeParameters(rxMHz: 145.8, txMHz: 145.99, satelliteOwner: owner)
+        _ = try await radio.getFrequencyScanStatus()
+        link.setRadioTransmitting(true)
+        try await radio.leaveOwnedSatelliteMode(owner: owner)
+        link.setRadioTransmitting(false)
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite])
+
+        try await radio.setFrequencyScan(frequencyMHz: 146.52, mode: .scanUp, step: .fiveKHz,
+                                         rxSubAudio: nil, txSubAudio: nil)
+        try await radio.leaveOwnedSatelliteMode(owner: owner)
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite, .scanUp])
+
+        try await radio.setFreqModeParameters(rxMHz: 145.8, txMHz: 145.99, satelliteOwner: owner)
+        await radio.disconnect()
+        try await radio.connect()
+        try await radio.leaveOwnedSatelliteMode(owner: owner)
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite, .scanUp, .satellite])
     }
 
     private func makeFixture() -> (RadioManager, RadioLinkFixture, UUID) {

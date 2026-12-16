@@ -5,7 +5,7 @@ import CoreLocation
 import SatelliteKit
 #endif
 
-struct SatPass: Equatable {
+struct SatPass: Equatable, Sendable {
     let startUTC: Int
     let maxEl: Double
     let maxUTC: Int
@@ -30,17 +30,17 @@ enum SatPassError: Error, LocalizedError {
 }
 
 enum SatPassPredictor {
-    private static let minElevationDeg: Double = 0.0
-    private static let timeStepSeconds: Int = 10
+    private nonisolated static let timeStepSeconds: Int = 10
 
-    static func nextPass(
+    @concurrent nonisolated static func nextPass(
         tle: TLERecord,
         observer: CLLocation,
         days: Int = 3,
-        minElevation: Double = 5.0
+        minElevation: Double = 5.0,
+        start: Date = .now
     ) async throws -> SatPass? {
 #if canImport(SatelliteKit)
-        guard observer.altitude >= 0 else {
+        guard CLLocationCoordinate2DIsValid(observer.coordinate), observer.altitude.isFinite else {
             throw SatPassError.invalidObserver
         }
 
@@ -53,56 +53,30 @@ enum SatPassPredictor {
         let elements = try Elements(tle.name, tle.line1, tle.line2)
         let sat = Satellite(withTLE: elements)
 
-        let now = Date()
-        let endDate = now.addingTimeInterval(Double(days) * 24 * 3600)
+        guard days > 0 else { return nil }
+        let end = start.addingTimeInterval(Double(days) * 86_400)
+        let epoch = Date(ds1950: sat.t₀Days1950)
+        var activePass: (start: Int, maximum: Double, peak: Int)?
+        var time = start
 
-        var bestPass: SatPass?
-        var searchingForAOS = true
-
-        var t = now
-        var lastEl: Double = -90.0
-        var aosTime: Date?
-        var losTime: Date?
-
-        while t < endDate {
-            let mins = sat.minsAfterEpoch + (t.timeIntervalSince1970 - now.timeIntervalSince1970) / 60.0
-            let top = try? sat.topPosition(minsAfterEpoch: mins, observer: obs)
-            let el = top?.elev ?? -90.0
-
-            if searchingForAOS {
-                if el > minElevation && lastEl <= minElevation {
-                    searchingForAOS = false
-                    aosTime = t
+        while time <= end {
+            try Task.checkCancellation()
+            let minutes = time.timeIntervalSince(epoch) / 60
+            let elevation = try sat.topPosition(minsAfterEpoch: minutes, observer: obs).elev
+            let unix = Int(time.timeIntervalSince1970)
+            if elevation >= minElevation {
+                if elevation > (activePass?.maximum ?? -.infinity) {
+                    activePass = (start: activePass?.start ?? unix, maximum: elevation, peak: unix)
                 }
-            } else {
-                if el > maxEl {
-                    maxEl = el
-                    maxUTC = Int(t.timeIntervalSince1970)
-                }
-                if el < minElevation && lastEl >= minElevation {
-                    losTime = t
-                    let startUTC = Int(aosTime?.timeIntervalSince1970 ?? 0)
-                    let endUTC = Int(losTime?.timeIntervalSince1970 ?? 0)
-                    bestPass = SatPass(
-                        startUTC: startUTC,
-                        maxEl: maxEl,
-                        maxUTC: maxUTC,
-                        endUTC: endUTC
-                    )
-                    break
-                }
+            } else if let active = activePass {
+                return SatPass(startUTC: active.start, maxEl: active.maximum, maxUTC: active.peak, endUTC: unix)
             }
-
-            lastEl = el
-            t = t.addingTimeInterval(Double(timeStepSeconds))
+            time.addTimeInterval(Double(timeStepSeconds))
         }
-
-        return bestPass
+        return nil
 #else
         throw SatPassError.sgp4Unavailable
 #endif
     }
 
-    private static var maxEl: Double = 0.0
-    private static var maxUTC: Int = 0
 }
