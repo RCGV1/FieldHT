@@ -255,34 +255,49 @@ struct ConnectView: View {
     }
 
     private var radioSummary: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            radioIdentity
-            if isBusy {
-                ProgressView()
-                    .accessibilityHidden(true)
-            } else if !radioManager.isConnected, canScan {
+        let id = selectedRadio?.id ?? radioManager.lastPairedDeviceUUID
+        let identity = id.map { LocalRadioID($0, among: radioIDs) }
+        return VStack(alignment: .leading, spacing: 16) {
+            radioFaceplate(identity: identity)
+            if !isBusy, !radioManager.isConnected, canScan {
                 Button("Reconnect", action: reconnectSavedRadio)
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 12)
     }
 
-    private var radioIdentity: some View {
-        let id = selectedRadio?.id ?? radioManager.lastPairedDeviceUUID
-        let identity = id.map { LocalRadioID($0, among: radioIDs) }
-        return HStack(spacing: 12) {
-            radioIcon(tint: identity?.tint ?? Color.accentColor)
-            VStack(alignment: .leading, spacing: 3) {
+    private func radioFaceplate(identity: LocalRadioID?) -> some View {
+        let tint = identity?.tint ?? Color.accentColor
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 16))
+        return layout {
+            Image("UVProOutline")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 48, height: 48)
+                .foregroundStyle(tint)
+                .frame(width: 68, height: 72)
+                .background(tint.opacity(0.12).gradient, in: RoundedRectangle(cornerRadius: 15))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 15)
+                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 5) {
                 Text(selectedRadio?.name ?? (hasSavedRadio ? savedRadioName : "Radio"))
-                    .font(.headline)
+                    .font(.title3.weight(.semibold))
                 identity?.label
-                HStack(spacing: 4) {
-                    if radioManager.isConnected && !isBusy {
+                HStack(spacing: 6) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                    } else if radioManager.isConnected {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                             .accessibilityHidden(true)
