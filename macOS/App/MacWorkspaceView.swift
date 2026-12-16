@@ -5,12 +5,13 @@ import FieldHTProtocol
 import FieldHTMacCore
 
 enum WorkspacePage: String, CaseIterable, Identifiable {
-    case radio = "Radio", connection = "Connect", settings = "Settings"
+    case radio = "Radio", channels = "Channels", connection = "Connect", settings = "Settings"
     case audio = "Audio", digital = "Digital", firmware = "Firmware", activity = "Activity"
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .radio: return "radio"
+        case .channels: return "list.number"
         case .audio: return "waveform"
         case .digital: return "paperplane.fill"
         case .firmware: return "cpu"
@@ -29,7 +30,7 @@ struct MacWorkspaceView: View {
         NavigationSplitView {
             List(selection: $page) {
                 Section("FieldHT") {
-                    ForEach([WorkspacePage.radio, .connection, .settings]) { item in
+                    ForEach([WorkspacePage.radio, .channels, .connection, .settings]) { item in
                         Label(item.rawValue, systemImage: item.symbol).tag(item)
                     }
                 }
@@ -54,7 +55,21 @@ struct MacWorkspaceView: View {
             Group {
                 switch page ?? .connection {
                 case .connection: MacConnectionView(session: session)
-                case .radio: MacRadioDashboard(session: session, onConnect: { page = .connection })
+                case .radio:
+                    MacRadioDashboard(session: session, onConnect: { page = .connection }, onChannels: { page = .channels })
+                case .channels:
+                    if session.connected {
+                        VStack(spacing: 16) {
+                            MacMemoryGroupView(session: session)
+                            MacChannelTableView(session: session)
+                                .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                        .padding(24)
+                        .background(MacTheme.pageBackground)
+                    } else {
+                        MacDisconnectedView(session: session, onConnect: { page = .connection })
+                    }
                 case .settings: MacSettingsView(session: session, onConnect: { page = .connection })
                 case .audio: MacAudioConsoleView(session: session, onConnect: { page = .connection })
                 case .digital: MacDigitalView(session: session)
@@ -234,6 +249,7 @@ struct MacChannelTableView: View {
                     TableColumn("Receive") { Text(String(format: "%.5f", $0.rxFreq)).monospacedDigit() }
                     TableColumn("Transmit") { Text($0.txDisable ? "Disabled" : String(format: "%.5f", $0.txFreq)).monospacedDigit() }
                     TableColumn("Mode") { Text($0.rxMod.rawValue) }.width(60)
+                    TableColumn("TX Power") { Text($0.transmitPower.rawValue) }.width(75)
                 }
                 HStack {
                     Text(session.channelLoadMessage).foregroundStyle(.secondary).font(.caption)

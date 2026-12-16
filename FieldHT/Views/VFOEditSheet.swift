@@ -9,7 +9,7 @@ struct VFOEditSheet: View {
     @State private var txFreqString: String
     @State private var isSimplex: Bool
     @State private var bandwidth: BandwidthType
-    @State private var txPower: ChannelTransmitPower?
+    @State private var txPower: ChannelTransmitPower
     @State private var scan: Bool
 
     init(channel: Channel, onUpdate: @escaping (Channel) -> Void) {
@@ -71,9 +71,8 @@ struct VFOEditSheet: View {
                     }
 
                     Picker("TX Power", selection: $txPower) {
-                        if channel.transmitPower == nil { Text("Custom").tag(nil as ChannelTransmitPower?) }
                         ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
-                            Text(power.rawValue).tag(Optional(power))
+                            Text(power.rawValue).tag(power)
                         }
                     }
                     Toggle("Scan", isOn: $scan)

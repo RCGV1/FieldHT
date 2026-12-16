@@ -27,6 +27,92 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(session.settings?.kissUploadTxMessage, true)
     }
 
+    func testV147PowerAndAudioChoicesRoundTripIndependently() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        let twoHours = try XCTUnwrap(RadioPresentation.autoPowerOffOptions.first { $0.label == "2 hours" })
+        let speakerOff = try XCTUnwrap(RadioPresentation.radioSpeakerChoices(current: 0).first { $0.label == "Off" })
+        let bluetoothGain = try XCTUnwrap(RadioPresentation.micGainOptions.first { $0.label == "+6 dB" })
+        await session.updateSettings {
+            $0.micGain = 3
+            $0.disableBluetoothMic = true
+        }
+        await session.updateSettings { $0.autoPowerOff = twoHours.value }
+        await session.updateSettings { $0.localSpeaker = speakerOff.value }
+        await session.updateSettings { $0.btMicGain = bluetoothGain.value }
+
+        XCTAssertEqual(session.settings?.autoPowerOff, 4)
+        XCTAssertEqual(session.settings?.localSpeaker, 2)
+        XCTAssertEqual(session.settings?.micGain, 3)
+        XCTAssertEqual(session.settings?.btMicGain, 5)
+        XCTAssertEqual(session.settings?.disableBluetoothMic, true)
+    }
+
+    func testStartupTextPastedLineEndingsPreserveSpacingAndBlankLines() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let pasted = "  AB  \r\n\r\nCD\rEF\n GH \n"
+        let saved = try await session.saveStartupText(pasted, replacing: original)
+        let reloaded = try await session.readStartupText()
+        XCTAssertEqual(reloaded, saved)
+        XCTAssertEqual(Array(saved.text.utf8), Array("  AB  \n\nCD\nEF\n GH \n".utf8))
+        XCTAssertEqual(saved.color, original.color)
+    }
+
+    func testStartupTextCountsNormalizedBytesAndRejectsSeventhLineBeforeWrite() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let prefix = String(repeating: "A", count: 244)
+        let saved = try await session.saveStartupText(prefix + "\r\n1\r\n2\r\n3", replacing: original)
+        XCTAssertEqual(saved.text.utf8.count, 250)
+        do {
+            _ = try await session.saveStartupText("a\rb\rc\rd\re\rf\rg", replacing: saved)
+            XCTFail("A seventh line must not be written")
+        } catch StartupText.Failure.tooManyLines {}
+        let reloaded = try await session.readStartupText()
+        XCTAssertEqual(reloaded, saved)
+    }
+
+    func testStartupTextColorOnlyChangesVerifyAndPreserveHeader() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let cyan = StartupTextColor.encode(rgb: 0x33CCFF, preserving: original.color)
+        XCTAssertEqual(cyan, 0x1233CCFF)
+        XCTAssertEqual(StartupTextColor.rgb(cyan), 0x33CCFF)
+
+        peer.ignoreNextStartupWrite = true
+        let unchanged = try await session.saveStartupText(original.text, color: original.color, replacing: original)
+        XCTAssertEqual(unchanged, original)
+        do {
+            _ = try await session.saveStartupText(original.text, color: cyan, replacing: original)
+            XCTFail("A color-only save must check the returned header")
+        } catch StartupText.Failure.unconfirmed {}
+
+        let saved = try await session.saveStartupText(original.text, color: cyan, replacing: original)
+        XCTAssertEqual(saved.text, original.text)
+        XCTAssertEqual(saved.color, 0x1233CCFF)
+        do {
+            _ = try await session.saveStartupText("Stale", replacing: original)
+            XCTFail("A color-only change must invalidate stale editors")
+        } catch StartupText.Failure.changed {}
+
+        let reset = StartupTextColor.defaultWord(preserving: saved.color)
+        XCTAssertEqual(reset, 0x12000000)
+        XCTAssertNil(StartupTextColor.rgb(reset))
+        let result = try await session.saveStartupText("FIELD TEST", color: reset, replacing: saved)
+        XCTAssertEqual(result.text, "FIELD TEST")
+        XCTAssertEqual(result.color, reset)
+    }
+
     func testStartupTextPreservesColorAndVerifiesReadback() async throws {
         let peer = MacOfflineRadio()
         let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
@@ -450,6 +536,27 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(verified, 4)
         XCTAssertEqual(session.channels.first { $0.channelID == 3 }?.name, "123456789")
         session.disconnect()
+    }
+
+    func testBulkRenamePreservesBothPowerFlagsDisplayedAsHigh() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        var channel = try XCTUnwrap(session.channels.first { $0.channelID == 0 })
+        channel.txAtMaxPower = true
+        channel.txAtMedPower = true
+        peer.setMemoryFixture(channel, region: 0)
+        let rows = try MacChannelImport.parse("slot,rx,tx,name\n1,,,Renamed", slotCount: 64)
+        let plan = try await session.prepareBulkChannels(rows)
+        XCTAssertEqual(plan.channels.first?.transmitPower, .high)
+        try await session.programBulkChannels(plan, startingAt: 0, shouldStop: { false }, verified: {})
+        let saved = try XCTUnwrap(session.channels.first { $0.channelID == 0 })
+        XCTAssertEqual(saved.name, "Renamed")
+        XCTAssertEqual(saved.transmitPower, .high)
+        XCTAssertTrue(saved.txAtMaxPower)
+        XCTAssertTrue(saved.txAtMedPower)
     }
 
     func testBulkBatchTiming() async throws {

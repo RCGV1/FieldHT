@@ -25,7 +25,7 @@ struct ChannelDetailView: View {
     @State private var talkAround: Bool
     @State private var txDisable: Bool
     @State private var mute: Bool
-    @State private var txPower: ChannelTransmitPower?
+    @State private var txPower: ChannelTransmitPower
     @State private var rxSubAudio: SubAudio?
     @State private var txSubAudio: SubAudio?
     
@@ -230,9 +230,8 @@ struct ChannelDetailView: View {
             }
             
             Picker("TX Power", selection: $txPower) {
-                if channel.transmitPower == nil { Text("Custom").tag(nil as ChannelTransmitPower?) }
                 ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
-                    Text(power.rawValue).tag(Optional(power))
+                    Text(power.rawValue).tag(power)
                 }
             }
         }

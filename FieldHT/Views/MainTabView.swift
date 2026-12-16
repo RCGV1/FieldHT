@@ -11,14 +11,41 @@ import SwiftData
 struct MainTabView: View {
     @EnvironmentObject private var radioManager: RadioManager
 
+    private enum Page: Hashable {
+        case radio, channels, connect, settings
+    }
+
+    @State private var page: Page = .radio
+
     var body: some View {
-        TabView {
+        TabView(selection: $page) {
             tabContainer {
                 RadioControlView()
             }
             .tabItem {
                 Label("Radio", systemImage: "radio")
             }
+            .tag(Page.radio)
+
+            tabContainer {
+                if let controller = radioManager.radioController, radioManager.isConnected {
+                    ChannelListView(radioController: controller)
+                } else {
+                    ContentUnavailableView {
+                        Label("Connect a Radio", systemImage: "list.number")
+                    } description: {
+                        Text("Connect your radio to view and program channels.")
+                    } actions: {
+                        Button("Open Connect") { page = .connect }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .navigationTitle("Channels")
+                }
+            }
+            .tabItem {
+                Label("Channels", systemImage: "list.number")
+            }
+            .tag(Page.channels)
 
             tabContainer {
                 ConnectView()
@@ -26,6 +53,7 @@ struct MainTabView: View {
             .tabItem {
                 Label("Connect", systemImage: "antenna.radiowaves.left.and.right")
             }
+            .tag(Page.connect)
 
             tabContainer {
                 SettingsView()
@@ -33,6 +61,7 @@ struct MainTabView: View {
             .tabItem {
                 Label("Settings", systemImage: "gearshape.fill")
             }
+            .tag(Page.settings)
         }
     }
 

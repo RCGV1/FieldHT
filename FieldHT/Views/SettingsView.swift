@@ -57,7 +57,7 @@ struct SettingsView: View {
                 if let radio = radioManager.radioController,
                    StartupText.supports(firmwareVersion: radio.deviceInfo.firmwareVersion) {
                     NavigationLink {
-                        StartupTextEditor(read: radio.readStartupText, save: radio.saveStartupText)
+                        StartupTextEditor(read: radio.readStartupText, saveWithColor: radio.saveStartupText)
                     } label: {
                         Label("Startup Text", systemImage: "text.alignleft")
                     }
@@ -164,13 +164,6 @@ private struct RadioSetupSettingsView: View {
                     }
 
                     NavigationLink {
-                        ChannelListView(radioController: radioController)
-                            .environmentObject(radioManager)
-                    } label: {
-                        Label("Channels & Groups", systemImage: "list.number")
-                    }
-
-                    NavigationLink {
                         PFSettingsView(radioController: radioController, viewModel: viewModel)
                     } label: {
                         Label("Programmable Buttons", systemImage: "button.vertical.left.press")
@@ -251,19 +244,30 @@ private struct AudioSettingsView: View {
                     )
                 }
 
-                Picker("Radio Mic Gain", selection: Binding(get: { viewModel.settings?.micGain ?? 0 }, set: viewModel.updateMicGain)) {
+                Picker("Built-In Mic Gain", selection: Binding(get: { viewModel.settings?.micGain ?? 0 }, set: viewModel.updateMicGain)) {
                     ForEach(RadioPresentation.micGainOptions) { option in
                         Text(option.label).tag(option.value)
                     }
                 }
 
-                Picker("Local Speaker", selection: Binding(get: { viewModel.settings?.localSpeaker ?? 0 }, set: viewModel.updateLocalSpeaker)) {
-                    Text("Internal").tag(0)
-                    Text("External").tag(1)
-                    Text("Both").tag(2)
+                Picker("Radio Speaker", selection: Binding(get: { viewModel.settings?.localSpeaker ?? 0 }, set: viewModel.updateLocalSpeaker)) {
+                    ForEach(RadioPresentation.radioSpeakerChoices(current: viewModel.settings?.localSpeaker ?? 0)) { option in
+                        Text(option.label).tag(option.value)
+                    }
                 }
+
+                Toggle("Enable Bluetooth Mic", isOn: Binding(
+                    get: { viewModel.settings?.disableBluetoothMic == false },
+                    set: { viewModel.updateDisableBluetoothMic(!$0) }
+                ))
+                Toggle("AI Noise Reduction", isOn: Binding(
+                    get: { viewModel.settings?.noiseSuppressionEnabled ?? false },
+                    set: viewModel.updateNoiseSuppressionEnabled
+                ))
             } header: {
                 Text("Radio Audio")
+            } footer: {
+                Text("Built-in mic gain adjusts the radio’s own microphone. Bluetooth mic gain is under Speaker Mic & BT Audio when a headset is connected.")
             }
 
             if hasSpeakerMicControls {
@@ -300,7 +304,7 @@ private struct TransmissionSettingsView: View {
                 }
 
                 Picker("Time-Out Timer", selection: Binding(get: { viewModel.settings?.txTimeLimit ?? 0 }, set: viewModel.updateTxTimeLimit)) {
-                    ForEach(RadioPresentation.txLimitOptions) { option in
+                    ForEach(RadioPresentation.txLimitChoices(current: viewModel.settings?.txTimeLimit ?? 0)) { option in
                         Text(option.label).tag(option.value)
                     }
                 }
@@ -324,19 +328,17 @@ private struct TransmissionSettingsView: View {
                 }
                 .disabled(!(viewModel.settings?.voxEnabled ?? false))
 
-                Picker("Delay", selection: Binding(get: { viewModel.settings?.voxDelay ?? 0 }, set: viewModel.updateVoxDelay)) {
-                    ForEach(0...7, id: \.self) { value in
-                        Text(value == 0 ? "Shortest" : "Level \(value + 1)").tag(value)
+                Picker("Release Delay", selection: Binding(get: { viewModel.settings?.voxDelay ?? 0 }, set: viewModel.updateVoxDelay)) {
+                    ForEach(RadioPresentation.voxDelayChoices(current: viewModel.settings?.voxDelay ?? 0)) { option in
+                        Text(option.label).tag(option.value)
                     }
                 }
                 .disabled(!(viewModel.settings?.voxEnabled ?? false))
 
-                Toggle("Disable Bluetooth Mic for VOX", isOn: Binding(get: { viewModel.settings?.disableBluetoothMic ?? false }, set: viewModel.updateDisableBluetoothMic))
-                Toggle("Noise Suppression", isOn: Binding(get: { viewModel.settings?.noiseSuppressionEnabled ?? false }, set: viewModel.updateNoiseSuppressionEnabled))
             } header: {
                 Text("VOX")
             } footer: {
-                Text("VOX starts transmission when the selected microphone detects speech. Test sensitivity at low power before relying on it.")
+                Text("VOX starts transmission when the selected microphone detects sound. Release Delay is how long it waits after the sound stops.")
             }
         }
         .navigationTitle("Transmission")
@@ -352,17 +354,12 @@ private struct PowerSettingsView: View {
                 Toggle("Auto Power On", isOn: Binding(get: { viewModel.settings?.autoPowerOn ?? false }, set: viewModel.updateAutoPowerOn))
 
                 Picker("Auto Power Off", selection: Binding(get: { viewModel.settings?.autoPowerOff ?? 0 }, set: viewModel.updateAutoPowerOff)) {
-                    Text("Off").tag(0)
-                    Text("Level 1 (Short)").tag(1)
-                    Text("Level 2").tag(2)
-                    Text("Level 3").tag(3)
-                    Text("Level 4 (Medium)").tag(4)
-                    Text("Level 5").tag(5)
-                    Text("Level 6").tag(6)
-                    Text("Level 7 (Long)").tag(7)
+                    ForEach(RadioPresentation.autoPowerOffOptions) { option in
+                        Text(option.label).tag(option.value)
+                    }
                 }
 
-                Toggle("Power Saving", isOn: Binding(get: { viewModel.settings?.powerSavingMode ?? false }, set: viewModel.updatePowerSavingMode))
+                Toggle("Low Power Mode", isOn: Binding(get: { viewModel.settings?.powerSavingMode ?? false }, set: viewModel.updatePowerSavingMode))
             }
         }
         .navigationTitle("Power")
@@ -419,7 +416,7 @@ private struct AdvancedSettingsView: View {
                 Toggle("Keep Headset Connected", isOn: Binding(get: { viewModel.settings?.keepAghfpLink ?? false }, set: viewModel.updateKeepAghfpLink))
                 Toggle("Disable Key and Operation Tones", isOn: Binding(get: { viewModel.settings?.disTone ?? false }, set: viewModel.updateDisTone))
                 Toggle("Use Freq Range 2", isOn: Binding(get: { viewModel.settings?.useFreqRange2 ?? false }, set: viewModel.updateUseFreqRange2))
-                Toggle("Leading Sync Bit", isOn: Binding(get: { viewModel.settings?.leadingSyncBitEn ?? false }, set: viewModel.updateLeadingSyncBitEn))
+                Toggle("Signaling Preamble", isOn: Binding(get: { viewModel.settings?.leadingSyncBitEn ?? false }, set: viewModel.updateLeadingSyncBitEn))
                 Toggle("Pairing at Power On", isOn: Binding(get: { viewModel.settings?.pairingAtPowerOn ?? false }, set: viewModel.updatePairingAtPowerOn))
                 Toggle("Disable Digital Mute", isOn: Binding(get: { viewModel.settings?.disDigitalMute ?? false }, set: viewModel.updateDisDigitalMute))
                 Toggle("Signaling ECC", isOn: Binding(get: { viewModel.settings?.signalingEccEn ?? false }, set: viewModel.updateSignalingEccEn))

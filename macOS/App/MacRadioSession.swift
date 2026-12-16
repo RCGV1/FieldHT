@@ -607,14 +607,14 @@ final class MacRadioSession {
         return try StartupText(record: payload)
     }
 
-    func saveStartupText(_ text: String, replacing previous: StartupText) async throws -> StartupText {
+    func saveStartupText(_ text: String, color: UInt32? = nil, replacing previous: StartupText) async throws -> StartupText {
         guard connected, !performingCommand, !audio.transmitting, !audio.preparing else {
             throw MacRadioError.unsupported("Finish the current radio operation before saving startup text.")
         }
         let token = epoch
         performingCommand = true
         defer { if token == epoch { performingCommand = false } }
-        return try await StartupText.save(text, replacing: previous, read: {
+        return try await StartupText.save(text, color: color, replacing: previous, read: {
             guard token == self.epoch else { throw MacRadioError.notConnected }
             return try await self.readStartupText()
         }, write: { body in

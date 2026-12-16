@@ -39,6 +39,37 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(RadioPresentation.screenTimeoutChoices(current: 0).last?.value, 0)
     }
 
+    func testV147PowerAndAudioChoicesChangeOnlyTheirWireFields() throws {
+        var seed = Settings.empty()
+        seed.autoShareLocCh = 30
+        seed.adaptiveResponse = true
+        seed.disTone = true
+        seed.powerSavingMode = true
+        seed.btMicGain = 5
+        seed.disableBluetoothMic = true
+        seed.voxDelay = 7
+
+        let before = ProtocolEncoder.encodeSettings(seed)
+        for choice in RadioPresentation.autoPowerOffOptions {
+            var edited = try ProtocolDecoder.decodeSettings(before)
+            edited.autoPowerOff = choice.value
+            var expected = before
+            expected[5] = (before[5] & 0x1F) | UInt8(choice.value << 5)
+            XCTAssertEqual(ProtocolEncoder.encodeSettings(edited), expected)
+        }
+
+        var edited = try ProtocolDecoder.decodeSettings(before)
+        edited.localSpeaker = try XCTUnwrap(RadioPresentation.radioSpeakerChoices(current: 0).first { $0.label == "Off" }).value
+        edited.disableBluetoothMic = false
+        edited.btMicGain = try XCTUnwrap(RadioPresentation.micGainOptions.first { $0.label == "+3 dB" }).value
+        var expected = before
+        expected[4] = (before[4] & 0x07) | 0xA0
+        expected[14] &= 0xF7
+        let encoded = ProtocolEncoder.encodeSettings(edited)
+        XCTAssertEqual(encoded, expected)
+        XCTAssertEqual(try ProtocolDecoder.decodeSettings(encoded).voxDelay, 7)
+    }
+
     func testPTTReleaseTransitionsKeepNeighborBitsAndDoNotRestoreStaleModes() throws {
         let modes: [(PTTReleaseMode, UInt8, UInt8)] = [
             (.none, 0, 0), (.idAndGPS, 0xE0, 0), (.id, 0x60, 0),
@@ -82,6 +113,7 @@ final class SettingsProtocolTests: XCTestCase {
             channel.txAtMaxPower = high
             channel.txAtMedPower = medium
             let original = try ProtocolDecoder.decodeChannel(ProtocolEncoder.encodeChannel(channel))
+            if high { XCTAssertEqual(original.transmitPower, .high) }
             var renamed = original
             renamed.name = "Renamed"
             renamed.transmitPower = original.transmitPower

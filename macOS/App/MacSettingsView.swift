@@ -24,29 +24,38 @@ struct MacSettingsView: View {
                     }
                 }
                 Section("Audio") {
-                    Picker("Radio Mic Gain", selection: integer(\.micGain)) {
+                    Picker("Built-In Mic Gain", selection: integer(\.micGain)) {
                         ForEach(RadioPresentation.micGainOptions) { Text($0.label).tag($0.value) }
                     }
-                    Picker("Local Speaker", selection: integer(\.localSpeaker)) {
-                        Text("Internal").tag(0); Text("External").tag(1); Text("Both").tag(2)
+                    Picker("Radio Speaker", selection: integer(\.localSpeaker)) {
+                        ForEach(RadioPresentation.radioSpeakerChoices(current: session.settings?.localSpeaker ?? 0)) {
+                            Text($0.label).tag($0.value)
+                        }
                     }
+                    Toggle("Enable Bluetooth Mic", isOn: Binding(
+                        get: { session.settings?.disableBluetoothMic == false },
+                        set: { enabled in Task { await session.updateSettings { $0.disableBluetoothMic = !enabled } } }
+                    ))
+                    Picker("Bluetooth Mic Gain", selection: integer(\.btMicGain)) {
+                        ForEach(RadioPresentation.micGainOptions) { Text($0.label).tag($0.value) }
+                    }
+                    .help("Adjusts a Bluetooth microphone connected to the radio.")
                 }
                 Section("Transmission") {
                     Picker("Transmission Hold", selection: integer(\.txHoldTime)) {
                         ForEach(RadioPresentation.txHoldOptions) { Text($0.label).tag($0.value) }
                     }
                     Picker("Time-Out Timer", selection: integer(\.txTimeLimit)) {
-                        ForEach(RadioPresentation.txLimitOptions) { Text($0.label).tag($0.value) }
+                        ForEach(RadioPresentation.txLimitChoices(current: session.settings?.txTimeLimit ?? 0)) { Text($0.label).tag($0.value) }
                     }
                     Toggle("Tail Eliminator", isOn: boolean(\.tailElim))
                     Toggle("PTT Lock", isOn: boolean(\.pttLock))
                 }
                 Section("Power") {
                     Toggle("Auto Power On", isOn: boolean(\.autoPowerOn))
-                    Toggle("Power Saving", isOn: boolean(\.powerSavingMode))
+                    Toggle("Low Power Mode", isOn: boolean(\.powerSavingMode))
                     Picker("Auto Power Off", selection: integer(\.autoPowerOff)) {
-                        Text("Off").tag(0)
-                        ForEach(1...7, id: \.self) { Text("Level \($0)").tag($0) }
+                        ForEach(RadioPresentation.autoPowerOffOptions) { Text($0.label).tag($0.value) }
                     }
                 }
                 Section("Display") {
@@ -81,7 +90,7 @@ struct MacSettingsView: View {
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
             .sheet(isPresented: $showStartupText) {
-                StartupTextEditor(read: session.readStartupText, save: session.saveStartupText)
+                StartupTextEditor(read: session.readStartupText, saveWithColor: session.saveStartupText)
             }
             .sheet(isPresented: $showBeacon) { MacBeaconSettingsView(session: session) }
             .disabled(session.performingCommand || session.audio.transmitting || session.audio.preparing)

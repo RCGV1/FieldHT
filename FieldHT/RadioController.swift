@@ -835,8 +835,8 @@ public class RadioController: ObservableObject {
     }
 
     @MainActor
-    func saveStartupText(_ text: String, replacing previous: StartupText) async throws -> StartupText {
-        try await StartupText.save(text, replacing: previous, read: readStartupText) { body in
+    func saveStartupText(_ text: String, color: UInt32? = nil, replacing previous: StartupText) async throws -> StartupText {
+        try await StartupText.save(text, color: color, replacing: previous, read: readStartupText) { body in
             guard self.isConnected, !self.isPerformingMaintenance else { throw BLEError.notConnected }
             try await self.connection.writeStartupText(body)
         }

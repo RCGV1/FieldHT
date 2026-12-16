@@ -114,18 +114,18 @@ public struct Channel: Codable, Equatable {
     public var mute: Bool
     public var name: String
     
-    public var transmitPower: ChannelTransmitPower? {
+    public var transmitPower: ChannelTransmitPower {
         get {
             switch (txAtMaxPower, txAtMedPower) {
             case (false, false): .low
             case (false, true): .medium
-            case (true, false): .high
-            case (true, true): nil
+            case (true, _): .high
             }
         }
         set {
-            // Keep unknown flag combinations until a stock power level is selected.
-            guard let newValue else { return }
+            // v147 displays High whenever the max flag is set. Reapplying the
+            // displayed choice during an unrelated edit must preserve both bits.
+            guard newValue != transmitPower else { return }
             txAtMaxPower = newValue == .high
             txAtMedPower = newValue == .medium
         }

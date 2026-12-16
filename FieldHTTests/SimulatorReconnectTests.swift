@@ -12,8 +12,10 @@ private final class RadioLinkFixture: BLEConnection {
     var nextError: BLEError?
     private(set) var regionWrites: [UInt8] = []
     var mismatchedChannelID: Int?
+    var channelRecords = [Int: Channel]()
     private(set) var regionNames = ["Group One", "Group Two"]
     private var startup = Data()
+    private(set) var startupWriteCount = 0
     private var settingsBody = ProtocolEncoder.encodeSettings(.empty())
     private var beaconBody = ProtocolEncoder.encodeBeaconSettings(.empty())
     var ignoreNextBeaconWrite = false
@@ -61,7 +63,13 @@ private final class RadioLinkFixture: BLEConnection {
         case .getHTStatus: response = Data([0]) + status
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
-            response = Data([0]) + ProtocolEncoder.encodeChannel(.empty(channelID: mismatchedChannelID ?? slot))
+            let channel = mismatchedChannelID.map { Channel.empty(channelID: $0) }
+                ?? channelRecords[slot] ?? .empty(channelID: slot)
+            response = Data([0]) + ProtocolEncoder.encodeChannel(channel)
+        case .writeRFCh:
+            let channel = try ProtocolDecoder.decodeChannel(request.body)
+            channelRecords[channel.channelID] = channel
+            response = Data([0, UInt8(channel.channelID)])
         case .setRegion:
             guard let target = request.body.first else { return }
             regionWrites.append(target)
@@ -80,6 +88,7 @@ private final class RadioLinkFixture: BLEConnection {
             response = Data([0])
         case .getMSG: response = Data([0]) + startup
         case .setMSG:
+            startupWriteCount += 1
             startup = request.body.count.isMultiple(of: 2) ? request.body : request.body + Data([0])
             response = Data([0])
         case .readBSSSettings: response = Data([0]) + beaconBody
@@ -145,6 +154,63 @@ final class SimulatorReconnectTests: XCTestCase {
         let saved = try await radio.saveStartupText("Field", replacing: initial)
         XCTAssertEqual(saved.text, "Field")
         XCTAssertEqual(saved.color, 0)
+    }
+
+    func testStartupColorRoundTripsWithoutRewritingUnchangedOrStaleDrafts() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+
+        let empty = try await radio.readStartupText()
+        let initialColor = StartupTextColor.encode(rgb: 0x33CCFF, preserving: 0x78000000)
+        let named = try await radio.saveStartupText("FIELD TEST", color: initialColor, replacing: empty)
+        let nextColor = StartupTextColor.encode(rgb: 0xFF8000, preserving: named.color)
+        let recolored = try await radio.saveStartupText(named.text, color: nextColor, replacing: named)
+        XCTAssertEqual(recolored.text, named.text)
+        XCTAssertEqual(recolored.color, nextColor)
+        XCTAssertEqual(link.startupWriteCount, 2)
+
+        let unchanged = try await radio.saveStartupText(recolored.text, color: nextColor, replacing: recolored)
+        XCTAssertEqual(unchanged, recolored)
+        do {
+            _ = try await radio.saveStartupText("Stale draft", replacing: named)
+            XCTFail("A stale editor must not overwrite the refreshed color")
+        } catch StartupText.Failure.changed {}
+        XCTAssertEqual(link.startupWriteCount, 2)
+
+        let renamed = try await radio.saveStartupText("Renamed", replacing: recolored)
+        XCTAssertEqual(renamed.color, nextColor)
+        let defaultColor = StartupTextColor.defaultWord(preserving: renamed.color)
+        let reset = try await radio.saveStartupText(renamed.text, color: defaultColor, replacing: renamed)
+        XCTAssertNil(StartupTextColor.rgb(reset.color))
+    }
+
+    func testSixLineStartupTextPreservesLineFeedsAndSpacesOverTheCommandConnection() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let lines = [
+            "  ##  ##  ",
+            "########",
+            "  ######  ",
+            "    ####    ",
+            "      ##      ",
+            "FIELD HT",
+        ]
+        let message = lines.joined(separator: "\n")
+        let previous = try await radio.readStartupText()
+        let saved = try await radio.saveStartupText(message, color: 0x33CCFF, replacing: previous)
+        let reloaded = try await radio.readStartupText()
+
+        XCTAssertEqual(Array(saved.text.utf8), Array(message.utf8))
+        XCTAssertEqual(Array(reloaded.text.utf8), Array(message.utf8))
+        XCTAssertEqual(reloaded.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init), lines)
+        XCTAssertEqual(StartupTextColor.rgb(reloaded.color), 0x33CCFF)
+        XCTAssertEqual(link.startupWriteCount, 1)
     }
 
     func testRepeatedBluetoothAvailableSignalKeepsRetryBudget() async throws {
@@ -300,6 +366,43 @@ final class SimulatorReconnectTests: XCTestCase {
         } catch {}
         XCTAssertTrue(link.regionWrites.isEmpty)
         XCTAssertEqual(manager.activeRegionIndex, 0)
+    }
+
+    func testChannelEditorSelectionPreservesBothPowerFlagsUntilPowerChanges() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let command = CommandConnection(bleConnection: link)
+        try await command.connect()
+
+        for slot in [0, 252] {
+            var fixture = Channel.empty(channelID: slot)
+            fixture.txAtMaxPower = true
+            fixture.txAtMedPower = true
+            link.channelRecords[slot] = fixture
+            let original = try await command.getChannel(slot)
+            XCTAssertEqual(original.transmitPower, .high)
+
+            var edited = original
+            edited.name = "Renamed"
+            edited.transmitPower = original.transmitPower
+            try await command.setChannel(edited)
+            let renamed = try await command.getChannel(slot)
+            XCTAssertEqual(renamed.name, "Renamed")
+            XCTAssertTrue(renamed.txAtMaxPower)
+            XCTAssertTrue(renamed.txAtMedPower)
+
+            edited = renamed
+            edited.transmitPower = .medium
+            try await command.setChannel(edited)
+            let medium = try await command.getChannel(slot)
+            XCTAssertFalse(medium.txAtMaxPower)
+            XCTAssertTrue(medium.txAtMedPower)
+            edited = medium
+            edited.transmitPower = .high
+            try await command.setChannel(edited)
+            let high = try await command.getChannel(slot)
+            XCTAssertTrue(high.txAtMaxPower)
+            XCTAssertFalse(high.txAtMedPower)
+        }
     }
 
     func testChannelReadRejectsReplyForAnotherSlot() async throws {

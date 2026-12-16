@@ -47,10 +47,22 @@ enum RadioPresentationTests {
             "TX hold uses the radio's tenth-of-a-second steps"
         )
         expectEqual(
-            RadioPresentation.txLimitOptions.allSatisfy { (0...31).contains($0.value) },
-            true,
-            "time-out timer options must fit the current five-bit field"
+            RadioPresentation.txLimitOptions.map(\.value),
+            [0, 1, 2, 3, 4, 5, 6, 12, 18, 24, 30],
+            "time-out timer offers the eleven stock v147 choices"
         )
+        expectEqual(RadioPresentation.txLimitChoices(current: 7).last?.value, 7, "keep off-menu TX limit")
+        expectEqual(RadioPresentation.autoPowerOffOptions.map(\.value), Array(0...7), "all timer codes")
+        expectEqual(
+            RadioPresentation.autoPowerOffOptions.map(\.label),
+            ["Off", "15 minutes", "30 minutes", "1 hour", "2 hours", "4 hours", "8 hours", "16 hours"],
+            "Auto Power Off uses the stock alarm durations"
+        )
+        expectEqual(RadioPresentation.radioSpeakerChoices(current: 0).map(\.label), ["Automatic", "On", "Off"], "radio speaker behavior")
+        expectEqual(RadioPresentation.radioSpeakerChoices(current: 3).last?.value, 3, "preserve the radio's alternate Auto code")
+        expectEqual(RadioPresentation.speakerMicAudioOptions.last?.label, "Squelch (SQ)", "speaker mic has a distinct fourth mode")
+        expectEqual(RadioPresentation.voxDelayChoices(current: 0).map(\.label), ["500 ms", "1000 ms", "1500 ms", "2000 ms", "2500 ms", "3000 ms"], "VOX releases in half-second steps")
+        expectEqual(RadioPresentation.voxDelayChoices(current: 7).last?.value, 7, "keep off-menu VOX delay")
         expectEqual(
             RadioPresentation.micGainOptions.map(\.label),
             ["-9 dB", "-6 dB", "-3 dB", "0 dB", "+3 dB", "+6 dB", "+9 dB", "+12 dB"],
