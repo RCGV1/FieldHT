@@ -23,8 +23,13 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var heldChannelReply: Data?
     private(set) var heldGroupNameReply: Data?
     private(set) var channelReads: [Int] = []
+    var nextFrequencyModeRejection: ReplyStatus?
+    var dropNextFrequencyModeAcknowledgment = false
+    var recordedFrequencyModeReplies: [Data] = []
+    private(set) var frequencyModeBodies: [Data] = []
     private var frequencyMode: FrequencyMode = .off
     private var previousFrequencyMode: FrequencyMode?
+    private var frequencyModeBody: Data?
     private(set) var frequencyModeWrites: [FrequencyMode] = []
 
     private(set) var regionNames = ["Group One", "Group Two"]
@@ -104,16 +109,31 @@ private final class RadioLinkFixture: BLEConnection {
         case .freqModeSetPar:
             guard let mode = try ProtocolDecoder.decodeFrequencyModeStatus(request.body).mode else { return }
             frequencyModeWrites.append(mode)
+            frequencyModeBodies.append(request.body)
+            if let rejection = nextFrequencyModeRejection {
+                nextFrequencyModeRejection = nil
+                response = Data([rejection.rawValue])
+                break
+            }
             previousFrequencyMode = frequencyMode
             frequencyMode = mode
-            return
+            frequencyModeBody = Data(request.body.prefix(14))
+            if dropNextFrequencyModeAcknowledgment {
+                dropNextFrequencyModeAcknowledgment = false
+                return
+            }
+            response = Data([0])
         case .freqModeGetStatus:
+            if !recordedFrequencyModeReplies.isEmpty {
+                response = recordedFrequencyModeReplies.removeFirst()
+                break
+            }
             let mode = previousFrequencyMode ?? frequencyMode
             previousFrequencyMode = nil
-            var body = ProtocolEncoder.encodeFreqModeSetPar(
-                rxFreqHzX: 146_520_000, txFreqHzX: 146_520_000, mode: mode
+            var body = frequencyModeBody ?? ProtocolEncoder.encodeFreqModeSetPar(
+                rxFreqHzX: 146_520_000, txFreqHzX: 146_520_000, mode: mode, includeExtendedParameters: false
             )
-            if mode == .scanUp || mode == .scanDown { body[13] = 0x40 }
+            body[12] = (body[12] & 0xf0) | UInt8(mode.rawValue)
             response = Data([0]) + body
         case .getMSG: response = Data([0]) + startup
         case .setMSG:
@@ -500,7 +520,7 @@ final class SimulatorReconnectTests: XCTestCase {
             XCTAssertEqual(start.observe(stale, at: sentAt + .milliseconds(100)), .awaitingConfirmation,
                            "Mode \(mode) must stay on Scanning while the peer applies the command.")
             let active = try await radio.getFrequencyScanStatus()
-            XCTAssertTrue(active.isSeeking)
+            XCTAssertFalse(active.isSeeking, "Stock v147 can report the active mode before the seeking bit is set.")
             XCTAssertEqual(start.observe(active, at: sentAt + .milliseconds(200)), .active)
             XCTAssertEqual(start.observe(stale, at: sentAt + .milliseconds(1000)), .ended)
 
@@ -509,6 +529,150 @@ final class SimulatorReconnectTests: XCTestCase {
         }
         XCTAssertEqual(link.frequencyModeWrites, [.scanUp, .scanDown])
         await radio.disconnect()
+    }
+
+    func testFrequencyModeWireMatchesStockV147ForBothDirectionsAndAllSteps() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        defer { Task { await radio.disconnect() } }
+
+        for (mhz, hz) in [(146.52, UInt32(0x08bbb7c0)), (446.0, UInt32(0x1a956b80))] {
+            let frequency = withUnsafeBytes(of: hz.bigEndian) { Array($0) }
+            for mode in [FrequencyMode.scanUp, .scanDown, .exact, .off] {
+                for step in FrequencyScanStep.allCases {
+                    try await radio.setFrequencyScan(frequencyMHz: mhz, mode: mode, step: step,
+                                                     rxSubAudio: nil, txSubAudio: nil)
+                    var golden = frequency + frequency
+                    golden += [0, 0, 0, 0, UInt8(step.rawValue << 4 | mode.rawValue), 0, 0, 0]
+                    XCTAssertEqual(link.frequencyModeBodies.last, Data(golden))
+                    _ = try await radio.getFrequencyScanStatus() // previous mode
+                    let status = try await radio.getFrequencyScanStatus()
+                    XCTAssertEqual(status.mode, mode)
+                    XCTAssertEqual(status.step, step)
+                    XCTAssertEqual(status.rxMHz, mhz)
+                }
+            }
+        }
+    }
+
+    func testScanRejectionAndLostAcknowledgmentKeepDifferentOutcomes() async throws {
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        let radio = RadioController(connection: CommandConnection(bleConnection: link))
+        try await radio.connect()
+        defer { Task { await radio.disconnect() } }
+
+        link.nextFrequencyModeRejection = .invalidParameter
+        do {
+            try await radio.setFrequencyScan(frequencyMHz: 146.52, mode: .scanUp, step: .fiveKHz,
+                                             rxSubAudio: nil, txSubAudio: nil)
+            XCTFail("The explicit firmware rejection must surface.")
+        } catch ProtocolError.commandFailed(let status, _) {
+            XCTAssertEqual(status, .invalidParameter)
+        }
+        let unchanged = try await radio.getFrequencyScanStatus()
+        XCTAssertEqual(unchanged.mode, .off)
+
+        link.dropNextFrequencyModeAcknowledgment = true
+        try await radio.setFrequencyScan(frequencyMHz: 146.52, mode: .scanDown, step: .fiveKHz,
+                                         rxSubAudio: nil, txSubAudio: nil)
+        let stale = try await radio.getFrequencyScanStatus()
+        XCTAssertEqual(stale.mode, .off)
+        let confirmed = try await radio.getFrequencyScanStatus()
+        XCTAssertEqual(confirmed.mode, .scanDown)
+    }
+
+    func testScanSurvivesLinkLossAndCanBeStoppedAfterReconnect() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        try await manager.setFrequencyScan(frequencyMHz: 146.52, mode: .scanDown, stepKHz: 12.5,
+                                           rxSubAudio: nil, txSubAudio: nil)
+        _ = try await manager.getFrequencyScanStatus()
+        let active = try await manager.getFrequencyScanStatus()
+        XCTAssertEqual(active.mode, .scanDown)
+
+        link.interrupt()
+        try await waitUntil { manager.isConnected && link.attempts.count == 2 }
+        let afterReconnect = try await manager.getFrequencyScanStatus()
+        XCTAssertEqual(afterReconnect.mode, .scanDown)
+
+        try await manager.setFrequencyScan(frequencyMHz: 146.52, mode: .off, stepKHz: 12.5,
+                                           rxSubAudio: nil, txSubAudio: nil)
+        _ = try await manager.getFrequencyScanStatus()
+        let stopped = try await manager.getFrequencyScanStatus()
+        XCTAssertEqual(stopped.mode, .off)
+        XCTAssertEqual(link.frequencyModeWrites, [.scanDown, .off])
+    }
+
+    func testStockV147ScanStatusReportsDirectionBeforeSeekingAndCarrierDuringSeeking() async throws {
+        // Command 36 data captured from the stock VM, without its success byte.
+        let cases: [([UInt8], FrequencyMode, Double, Bool, Bool)] = [
+            ([0x08, 0xbb, 0xb7, 0xc0, 0x31, 0x00], .scanUp, 146.52, false, false),
+            ([0x08, 0xbb, 0xe8, 0x94, 0x31, 0x40], .scanUp, 146.5325, false, true),
+            ([0x08, 0xbb, 0xe8, 0x94, 0x31, 0xc0], .scanUp, 146.5325, true, true),
+            ([0x08, 0xbb, 0xb7, 0xc0, 0x32, 0x00], .scanDown, 146.52, false, false),
+            ([0x08, 0xbb, 0x86, 0xec, 0x32, 0x40], .scanDown, 146.5075, false, true),
+            ([0x08, 0xbb, 0x86, 0xec, 0x32, 0xc0], .scanDown, 146.5075, true, true)
+        ]
+        let link = RadioLinkFixture(fixtureDeviceUUID: UUID())
+        link.recordedFrequencyModeReplies = cases.map { bytes, _, _, _, _ in
+            Data([0]) + Data(bytes.prefix(4)) + Data([0x08, 0xbb, 0xb7, 0xc0, 0, 0, 0, 0]) + Data(bytes.suffix(2))
+        }
+        let connection = CommandConnection(bleConnection: link)
+        try await connection.connect()
+        defer { Task { await connection.disconnect() } }
+        for (_, mode, mhz, tuned, seeking) in cases {
+            let status = try await connection.getFreqModeStatus()
+            XCTAssertEqual(status.mode, mode)
+            XCTAssertEqual(status.rxMHz, mhz, accuracy: 0.000_001)
+            XCTAssertEqual(status.txMHz, 146.52, accuracy: 0.000_001)
+            XCTAssertEqual(status.isTuned, tuned)
+            XCTAssertEqual(status.isSeeking, seeking)
+        }
+        XCTAssertTrue(link.recordedFrequencyModeReplies.isEmpty)
+    }
+
+    func testAutoContinueIgnoresRepeatedStatusFromPreviousHit() {
+        for direction in [-1, 1] {
+            let hit = 146.52
+            func accepts(_ frequency: Double, after previous: Double?) -> Bool {
+                AdvancedFrequencyScanStore.isNewSweepHit(
+                    frequency, after: previous, direction: direction, stepKHz: 12.5
+                )
+            }
+            XCTAssertTrue(accepts(hit, after: nil))
+            XCTAssertFalse(accepts(hit, after: hit))
+            XCTAssertFalse(accepts(hit + Double(direction) * 0.000_01, after: hit))
+            XCTAssertFalse(accepts(hit - Double(direction) * 0.0125, after: hit))
+            XCTAssertTrue(accepts(hit + Double(direction) * 0.0125, after: hit))
+        }
+    }
+
+    func testAutoContinueAllowsTheLastInRangeStepInEitherDirection() {
+        let lower = 146.5075, upper = 146.5325, center = 146.52
+        for direction in [-1, 1] {
+            XCTAssertTrue(AdvancedFrequencyScanStore.canContinueSweep(
+                from: center, lower: lower, upper: upper, direction: direction, stepKHz: 12.5
+            ))
+            XCTAssertFalse(AdvancedFrequencyScanStore.canContinueSweep(
+                from: direction > 0 ? upper : lower, lower: lower, upper: upper, direction: direction, stepKHz: 12.5
+            ))
+        }
+    }
+
+    func testScanStartAtEitherCompletedBoundaryRestartsFromOppositeEdge() {
+        let lower = 144.0, upper = 148.0
+        let cases: [(Double, Int, Double)] = [
+            (lower, -1, upper), (upper, 1, lower),
+            (lower, 1, lower), (upper, -1, upper),
+            (146.52, 1, 146.52), (146.52, -1, 146.52),
+            (155, 1, lower), (88, -1, upper)
+        ]
+        for (current, direction, expected) in cases {
+            XCTAssertEqual(AdvancedFrequencyScanStore.scanOrigin(current, lower: lower, upper: upper, direction: direction), expected)
+        }
     }
 
     func testChannelReadRejectsReplyForAnotherSlot() async throws {

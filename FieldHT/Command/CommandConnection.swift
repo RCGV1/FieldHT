@@ -276,7 +276,8 @@ public class CommandConnection: BLEConnectionDelegate {
         mode: FrequencyMode,
         step: FrequencyScanStep = .fiveKHz,
         extendedParameter: UInt16 = 0,
-        includeExtendedParameters: Bool = true
+        includeExtendedParameters: Bool = true,
+        readAcknowledgment: Bool = false
     ) async throws {
         let body = ProtocolEncoder.encodeFreqModeSetPar(
             rxFreqHzX: rxFreqHzX,
@@ -288,6 +289,13 @@ public class CommandConnection: BLEConnectionDelegate {
             extendedParameter: extendedParameter,
             includeExtendedParameters: includeExtendedParameters
         )
+        if readAcknowledgment {
+            let reply = try await sendCommandAndWaitForReply(
+                commandGroup: .basic, command: BasicCommand.freqModeSetPar.rawValue, body: body, timeout: 0.75
+            )
+            try requireSuccess(reply)
+            return
+        }
         let data = ProtocolEncoder.encodeMessage(
             commandGroup: .basic,
             command: BasicCommand.freqModeSetPar.rawValue,
@@ -302,10 +310,11 @@ public class CommandConnection: BLEConnectionDelegate {
             command: BasicCommand.freqModeGetStatus.rawValue,
             body: Data()
         )
-        guard case .reply(.frequencyModeStatus(let status)) = reply else {
-            throw ProtocolError.invalidReply
+        if case .reply(.frequencyModeStatus(let status)) = reply { return status }
+        if case .reply(.error(let status, let message)) = reply {
+            throw ProtocolError.commandFailed(status, message)
         }
-        return status
+        throw ProtocolError.invalidReply
     }
 
     public func getFrequencyRanges() async throws -> DeviceFrequencyRanges {
@@ -386,8 +395,8 @@ public class CommandConnection: BLEConnectionDelegate {
             return .frequencyModeStatus(try ProtocolDecoder.decodeFrequencyModeStatus(Data(message.body.dropFirst(1))))
 
         case (.basic, BasicCommand.freqModeSetPar.rawValue):
-            // Reverse-engineered command 35 (freqModeSetPar). Treat reply as ack.
-            return .success
+            let status = try decodeReplyStatus(message.body)
+            return status == .success ? .success : .error(status, "Radio rejected the frequency mode")
 
         case (.basic, BasicCommand.readFreqRange.rawValue):
             let replyStatus = try decodeReplyStatus(message.body)

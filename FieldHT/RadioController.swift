@@ -979,15 +979,20 @@ public class RadioController: ObservableObject {
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
         guard frequencyMHz.isFinite, (0..<1073.741824).contains(frequencyMHz) else { throw ProtocolError.decodeError("Invalid scan frequency") }
         let frequencyHz = UInt32(max(0, Int((frequencyMHz * 1_000_000.0).rounded())))
-        try await connection.setFreqModeParameters(
-            rxFreqHzX: frequencyHz,
-            txFreqHzX: frequencyHz,
-            rxSubAudio: rxSubAudio,
-            txSubAudio: txSubAudio,
-            mode: mode,
-            step: step,
-            includeExtendedParameters: supportsExtendedFrequencyModeParameters
-        )
+        do {
+            try await connection.setFreqModeParameters(
+                rxFreqHzX: frequencyHz,
+                txFreqHzX: frequencyHz,
+                rxSubAudio: rxSubAudio,
+                txSubAudio: txSubAudio,
+                mode: mode,
+                step: step,
+                includeExtendedParameters: supportsExtendedFrequencyModeParameters,
+                readAcknowledgment: deviceInfo.firmwareVersion >= 147
+            )
+        } catch ProtocolError.timeout {
+            // The monitor reads back the actual mode if the short acknowledgment is lost.
+        }
     }
 
     public func getFrequencyScanStatus() async throws -> FrequencyModeStatus {
