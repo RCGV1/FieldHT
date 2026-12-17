@@ -53,6 +53,31 @@ public enum BandwidthType: String, Codable, CaseIterable {
 public struct DCS: Codable, Equatable, Hashable, Sendable {
     public let n: Int
     
+    /// Decimal labels and inverse partners from the UV-Pro v147 firmware menu.
+    public static let inverseCodes: [Int: Int] = [
+        23: 47, 25: 244, 26: 464, 31: 627, 32: 51, 36: 172, 43: 445, 47: 23,
+        51: 32, 53: 452, 54: 413, 65: 271, 71: 306, 72: 245, 73: 506, 74: 174,
+        114: 712, 115: 152, 116: 754, 122: 225, 125: 365, 131: 364, 132: 546, 134: 223,
+        143: 412, 145: 274, 152: 115, 155: 731, 156: 265, 162: 503, 165: 251, 172: 36,
+        174: 74, 205: 263, 212: 356, 223: 134, 225: 122, 226: 411, 243: 351, 244: 25,
+        245: 72, 246: 523, 251: 165, 252: 462, 255: 446, 261: 732, 263: 205, 265: 156,
+        266: 454, 271: 65, 274: 145, 306: 71, 311: 664, 315: 423, 325: 526, 331: 465,
+        332: 455, 343: 532, 346: 612, 351: 243, 356: 212, 364: 131, 365: 125, 371: 734,
+        411: 226, 412: 143, 413: 54, 423: 315, 431: 723, 432: 516, 445: 43, 446: 255,
+        452: 53, 454: 266, 455: 332, 462: 252, 464: 26, 465: 331, 466: 662, 503: 162,
+        506: 73, 516: 432, 523: 246, 526: 325, 532: 343, 546: 132, 565: 703, 606: 631,
+        612: 346, 624: 632, 627: 31, 631: 606, 632: 624, 654: 743, 662: 466, 664: 311,
+        703: 565, 712: 114, 723: 431, 731: 155, 732: 261, 734: 371, 743: 654, 754: 116
+    ]
+
+    public static var selectableCodes: [Int] { inverseCodes.keys.sorted() }
+
+    public var label: String {
+        let normal = String(format: "%03d", n)
+        guard let inverse = Self.inverseCodes[n] else { return "DCS \(normal)" }
+        return "DCS \(normal)N / \(String(format: "%03d", inverse))I"
+    }
+
     public init(n: Int) {
         self.n = n
     }
@@ -89,6 +114,10 @@ public enum ChannelTransmitPower: String, CaseIterable {
     case low = "Low"
     case medium = "Medium"
     case high = "High"
+
+    public static func choices(supportsMedium: Bool, current: Self) -> [Self] {
+        supportsMedium || current == .medium ? allCases : [.low, .high]
+    }
 }
 
 /// Radio channel configuration
@@ -113,6 +142,8 @@ public struct Channel: Codable, Equatable {
     public var fixedTxPower: Bool
     public var mute: Bool
     public var name: String
+    /// Absent in backups made before this flag was decoded.
+    public var reverseFrequency: Bool?
     
     public var transmitPower: ChannelTransmitPower {
         get {
@@ -151,7 +182,8 @@ public struct Channel: Codable, Equatable {
         fixedBandwidth: Bool,
         fixedTxPower: Bool,
         mute: Bool,
-        name: String
+        name: String,
+        reverseFrequency: Bool? = nil
     ) {
         self.channelID = channelID
         self.txMod = txMod
@@ -173,5 +205,6 @@ public struct Channel: Codable, Equatable {
         self.fixedTxPower = fixedTxPower
         self.mute = mute
         self.name = name
+        self.reverseFrequency = reverseFrequency
     }
 }

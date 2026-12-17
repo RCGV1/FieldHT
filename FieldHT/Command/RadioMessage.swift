@@ -106,7 +106,7 @@ public enum ReplyMessage {
     case regionName(String)
     case pf(PFConfig)
     case pfActions(Data)
-    case volume(Int)
+    case volume(level: UInt8, maximum: UInt8)
     case frequencyModeStatus(FrequencyModeStatus)
     case frequencyRanges(DeviceFrequencyRanges)
     case registerNotificationAck(UInt8)

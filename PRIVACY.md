@@ -1,6 +1,6 @@
 # FieldHT Privacy Policy
 
-Last updated: April 5, 2026
+Last updated: December 16, 2026
 
 FieldHT is an iPhone app for controlling compatible handheld radios over Bluetooth.
 
@@ -8,8 +8,8 @@ FieldHT is an iPhone app for controlling compatible handheld radios over Bluetoo
 
 - Bluetooth: used to discover, connect to, and control compatible radios and supported speaker microphones.
 - Location: used for satellite pass predictions, pointing, and related geolocation features when you choose to use them.
-- Network access: used for optional online data sources such as SatNOGS, N2YO, and RepeaterBook.
-- Files you import: used only to import channel data you explicitly choose from documents such as CSV, PDF, or text files.
+- Network access: used for optional online data sources such as SatNOGS, CelesTrak, RepeaterBook, and firmware checks.
+- Files you import: used to import channels and restore radio configuration from files you choose. Exported backups can include callsigns, channel names, startup text, and stored radio coordinates.
 
 ## Data collection
 
@@ -19,13 +19,19 @@ FieldHT does not sell your personal information.
 
 FieldHT stores app preferences and radio-related settings on your device so the app can reconnect to your last radio, remember interface choices, cache satellite/reference data for offline use, and keep your workflow fast.
 
+If you enable BLE Capture, FieldHT saves diagnostic traffic locally. These files can contain radio settings, identifiers, and packet contents. Diagnostic capture is off by default in release builds.
+
 ## Third-party services
 
 When you use optional online features, requests may be sent to:
 
 - SatNOGS
-- N2YO
+- CelesTrak
 - RepeaterBook
+- Benshi for firmware update checks
+- Your configured APRS-IS server when you enable the IGate
+
+The optional IGate sends your callsign and passcode to the selected server. Forwarded packets may include callsigns, messages, and location data that become publicly visible on APRS-IS.
 
 Those services operate under their own terms and privacy practices.
 

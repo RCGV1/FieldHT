@@ -113,9 +113,6 @@ public class RadioManager: ObservableObject {
     }
     var currChIDUpper: Int { radioController?.state?.status.currChIDUpper ?? 0 }
     var isScanning: Bool {
-        if let scanStateOverride {
-            return scanStateOverride
-        }
         return radioController?.state?.status.isScan ?? radioController?.state?.settings.scan ?? false
     }
 
@@ -145,15 +142,28 @@ public class RadioManager: ObservableObject {
 
     
     @Published public var batteryVoltage: Double = 0.0
-    @Published public var batteryLevel: Int = 0
+    @Published public private(set) var batteryLevel: Int?
     @Published public var hmBatteryLevel: Int = 0
-    @Published private var scanStateOverride: Bool?
     private var hasNotifiedLowBattery = false
     private var lastSpeakerMicEvidenceAt: Date?
     private var lastMemoryChannelAIndex: Int?
     private var lastMemoryChannelBIndex: Int?
     
     @Published public var isBusy: Bool = false
+    @Published private(set) var switchingRegion: Int?
+    private var regionSwitchTask: Task<Void, Never>?
+
+    var groupProgress: (read: Int, total: Int)? {
+        guard let switchingRegion else { return nil }
+        let total = min(30, memoryChannelCount)
+        let read = activeRegionIndex == switchingRegion ? channels.count { (0..<total).contains($0.channelID) } : 0
+        return (read, total)
+    }
+
+    var isReadingGroupMemories: Bool {
+        guard let progress = groupProgress else { return false }
+        return switchingRegion != activeRegionIndex || progress.read < progress.total
+    }
     @Published public var errorMessage: String?
     
     private var connectionTask: Task<Void, Never>?
@@ -276,6 +286,9 @@ public class RadioManager: ObservableObject {
         let previousConnection = connectionTask
         let previousReconnect = reconnectTask
         connectionGeneration = UUID()
+        regionSwitchTask?.cancel()
+        regionSwitchTask = nil
+        switchingRegion = nil
         previousConnection?.cancel()
         previousReconnect?.cancel()
         connectionTask = nil
@@ -399,14 +412,6 @@ public class RadioManager: ObservableObject {
         radio.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                if let override = self?.scanStateOverride {
-                    let reportedScan =
-                        radio.state?.status.isScan ??
-                        radio.state?.settings.scan
-                    if reportedScan == override {
-                        self?.scanStateOverride = nil
-                    }
-                }
                 self?.refreshSpeakerMicEvidenceFromStatus()
                 self?.objectWillChange.send()
             }
@@ -460,7 +465,6 @@ public class RadioManager: ObservableObject {
                 self.isSpeakerMicConnecting = false
                 self.hmBatteryLevel = 0
                 self.lastSpeakerMicEvidenceAt = nil
-                self.scanStateOverride = nil
                 self.lastMemoryChannelAIndex = nil
                 self.lastMemoryChannelBIndex = nil
                 self.updateIdleTimerForCapture()
@@ -495,7 +499,6 @@ public class RadioManager: ObservableObject {
         isConnecting = false
         isSpeakerMicConnecting = false
         updateIdleTimerForCapture()
-        scanStateOverride = nil
         lastMemoryChannelAIndex = nil
         lastMemoryChannelBIndex = nil
 
@@ -793,6 +796,10 @@ public class RadioManager: ObservableObject {
     private func stopPolling() {
         radioPollTask?.cancel()
         radioPollTask = nil
+        batteryLevel = nil
+        batteryVoltage = 0
+        lastRadioBatteryRefreshAt = nil
+        hasNotifiedLowBattery = false
     }
 
     private var shouldReduceRadioPollingForSpeakerMic: Bool {
@@ -808,6 +815,11 @@ public class RadioManager: ObservableObject {
 
     private func runRadioBatteryPollLoop() async {
         await performRadioBatteryPollIfNeeded(reason: "initial")
+        if batteryLevel == nil {
+            // Some radios finish initializing their power status after connecting.
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            await performRadioBatteryPollIfNeeded(reason: "startup retry")
+        }
 
         while !Task.isCancelled {
             let interval = currentRadioPollInterval
@@ -835,20 +847,7 @@ public class RadioManager: ObservableObject {
             }
         }
 
-        do {
-            try await refreshBattery(
-                includeVoltage: !quietMode,
-                includeSpeakerMicBattery: !quietMode,
-                reason: reason,
-                quietMode: quietMode
-            )
-        } catch {
-            recordConnectionNote(category: "radio_poll_failed", message: "Radio battery poll failed", fields: [
-                "reason": reason,
-                "quiet_mode": String(quietMode),
-                "error": error.localizedDescription
-            ])
-        }
+        await refreshBattery(reason: reason, quietMode: quietMode)
     }
 
     private func startConnectionHealthLogging() {
@@ -890,20 +889,26 @@ public class RadioManager: ObservableObject {
         connectionHealthTask = nil
     }
     
-    private func refreshBattery(
-        includeVoltage: Bool,
-        includeSpeakerMicBattery: Bool,
-        reason: String,
-        quietMode: Bool
-    ) async throws {
-        guard let controller = radioController else { return }
-        if includeVoltage {
-            let volts = try await controller.batteryVoltage()
-            self.batteryVoltage = volts
+    private func refreshBattery(reason: String, quietMode: Bool) async {
+        guard let controller = radioController, !Task.isCancelled else { return }
+        let generation = connectionGeneration
+        func stillConnected() -> Bool {
+            !Task.isCancelled && connectionGeneration == generation && radioController === controller && isConnected
         }
-        let level = try await controller.batteryLevelAsPercentage()
-        self.batteryLevel = level
-        self.lastRadioBatteryRefreshAt = Date()
+
+        // The percentage and voltage selectors can succeed independently.
+        let percent = try? await controller.batteryLevelAsPercentage()
+        guard stillConnected() else { return }
+        batteryLevel = percent.flatMap { (0...100).contains($0) ? $0 : nil }
+        if batteryLevel != nil { lastRadioBatteryRefreshAt = Date() }
+
+        if !quietMode {
+            let volts = try? await controller.batteryVoltage()
+            guard stillConnected() else { return }
+            batteryVoltage = volts ?? 0
+        } else {
+            batteryVoltage = 0
+        }
 
         if currentStatus?.isAOCConnected == true {
             noteSpeakerMicEvidence()
@@ -911,8 +916,10 @@ public class RadioManager: ObservableObject {
 
         // The live AOC status bit appears noisy on some radios, so keep trying the
         // accessory battery read while we have recent evidence the speaker mic exists.
-        if includeSpeakerMicBattery && (supportsSpeakerMicAccessory || speakerMicEvidenceIsFresh || hasValidRadioReportedSpeakerMicBattery) {
-            if let hmLevel = try? await controller.rcBatteryLevel(), (1...100).contains(hmLevel) {
+        if !quietMode && (supportsSpeakerMicAccessory || speakerMicEvidenceIsFresh || hasValidRadioReportedSpeakerMicBattery) {
+            let accessoryLevel = try? await controller.rcBatteryLevel()
+            guard stillConnected() else { return }
+            if let hmLevel = accessoryLevel, (1...100).contains(hmLevel) {
                 self.hmBatteryLevel = hmLevel
                 noteSpeakerMicEvidence()
             } else if !speakerMicEvidenceIsFresh && currentStatus?.isAOCConnected != true {
@@ -920,11 +927,15 @@ public class RadioManager: ObservableObject {
             }
         }
 
+        guard let level = batteryLevel else {
+            recordConnectionNote(category: "radio_poll_failed", message: "Radio percentage unavailable", fields: ["reason": reason])
+            return
+        }
         recordConnectionNote(category: "radio_poll_completed", message: "Radio battery poll completed", fields: [
             "reason": reason,
             "quiet_mode": String(quietMode),
-            "include_voltage": String(includeVoltage),
-            "include_speaker_mic_battery": String(includeSpeakerMicBattery)
+            "include_voltage": String(!quietMode),
+            "include_speaker_mic_battery": String(!quietMode)
         ])
 
         // Fire a low-battery notification once when crossing below 10%.
@@ -1008,38 +1019,25 @@ public class RadioManager: ObservableObject {
     
     // MARK: - Scanning Control
     
-    public func toggleScan() {
-        setScanning(!isScanning)
-    }
-
     public func setScanning(_ shouldScan: Bool) {
-        print("RadioManager: setScanning(\(shouldScan))")
-        guard let controller = radioController else {
-            print("RadioManager: No controller!")
-            return
-        }
-        guard shouldScan != isScanning else { return }
-
-        isBusy = true
-        scanStateOverride = shouldScan
+        guard !isBusy else { return }
         Task {
-            do {
-                try await controller.toggleScan()
-                if controller.state?.status.isScan == shouldScan {
-                    scanStateOverride = nil
-                }
-
-                print("RadioManager: Channel scan toggled successfully")
-                isBusy = false
-            } catch {
-                scanStateOverride = nil
-                print("RadioManager: Failed to set scan state: \(error)")
-                errorMessage = "Failed to set scan state: \(error.localizedDescription)"
-                isBusy = false
-            }
+            do { _ = try await setScanningAndVerify(shouldScan) }
+            catch { errorMessage = "Failed to set scan state: \(error.localizedDescription)" }
         }
     }
-    
+
+    @discardableResult
+    func setScanningAndVerify(_ requested: Bool?) async throws -> Bool {
+        guard let controller = radioController else { throw BLEError.notConnected }
+        guard !isBusy else { throw RadioMaintenanceError.operationInProgress }
+        isBusy = true
+        defer { isBusy = false }
+        let scanning = try await controller.setMemoryScanning(requested)
+        guard radioController === controller else { throw BLEError.notConnected }
+        return scanning
+    }
+
     // MARK: - Radio Control Actions
     
     public func setChannelA(_ index: Int) {
@@ -1085,19 +1083,43 @@ public class RadioManager: ObservableObject {
     }
     
     public func setRegion(_ index: Int) {
-        guard let controller = radioController else { return }
-        isBusy = true
-        Task {
+        guard isConnected, !isBusy, switchingRegion == nil else { return }
+        let generation = connectionGeneration
+        switchingRegion = index
+        regionSwitchTask = Task {
             do {
-                try await controller.setRegion(index)
-                isBusy = false
+                try Task.checkCancellation()
+                try await switchRegionAndVerify(index, generation: generation)
             } catch {
+                guard !Task.isCancelled, generation == connectionGeneration else { return }
                 errorMessage = "Failed to set Region: \(error.localizedDescription)"
-                isBusy = false
             }
         }
     }
-    
+
+    func setRegionAndVerify(_ index: Int) async throws {
+        guard !isBusy, switchingRegion == nil else { throw RadioMaintenanceError.operationInProgress }
+        switchingRegion = index
+        try await switchRegionAndVerify(index, generation: connectionGeneration)
+    }
+
+    private func switchRegionAndVerify(_ index: Int, generation: UUID) async throws {
+        defer {
+            if generation == connectionGeneration {
+                switchingRegion = nil
+                regionSwitchTask = nil
+            }
+        }
+        guard generation == connectionGeneration, isConnected, let controller = radioController else {
+            throw BLEError.notConnected
+        }
+        try await controller.setRegion(index)
+        guard generation == connectionGeneration, isConnected, radioController === controller else {
+            throw BLEError.notConnected
+        }
+        guard activeRegionIndex == index else { throw RadioError.regionSwitchFailed }
+    }
+
     public func setSquelch(_ level: Int) {
         print("RadioManager: setSquelch(\(level))")
         guard let controller = radioController, var settings = controller.state?.settings else {

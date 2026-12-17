@@ -33,7 +33,7 @@ struct PFSettingsView: View {
     
     var body: some View {
         Group {
-            if viewModel.isPFLoading {
+            if viewModel.isPFLoading && viewModel.pfConfig == nil {
                 ProgressView("Loading PF settings...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = viewModel.pfErrorMessage {
@@ -142,7 +142,7 @@ struct PFSettingsView: View {
                         Text("When the radio reports Press Down and Release slots, pair them for momentary actions such as PTT.")
                     }
                 }
-                .disabled(viewModel.isPFSaving)
+                .disabled(viewModel.isPFSaving || viewModel.isPFLoading)
             } else {
                 ContentUnavailableView {
                     Label("No PF Config", systemImage: "exclamationmark.triangle")
@@ -160,8 +160,9 @@ struct PFSettingsView: View {
             }
         }
         .onAppear {
-            viewModel.loadPFConfig()
+            if viewModel.pfConfig == nil { viewModel.loadPFConfig() }
         }
+        .refreshable { await viewModel.refreshPFConfig() }
         .onChange(of: viewModel.pfConfig?.pf.count) { _, _ in
             // Clamp selection if the device reports fewer buttons than expected.
             if selectedButtonIndex >= buttonIDs.count {
@@ -280,7 +281,7 @@ struct PFSettingsView: View {
     }
     
     private func effectDisplayName(_ effect: PFEffectType) -> String {
-        effect.displayName
+        effect.displayName(firmwareVersion: radioController.deviceInfo.firmwareVersion)
     }
 }
 

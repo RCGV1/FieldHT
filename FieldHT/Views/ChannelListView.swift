@@ -53,7 +53,7 @@ struct ChannelListView: View {
     }
 
     private var channelActionsDisabled: Bool {
-        isHydrating || isImporting || isDocumentImporting || viewModel.isSaving ||
+        isHydrating || radioManager.switchingRegion != nil || isImporting || isDocumentImporting || viewModel.isSaving ||
             (syncError != nil && loadedSlots < expectedSlots)
     }
 
@@ -62,18 +62,30 @@ struct ChannelListView: View {
         if isHydrating || syncError != nil {
             VStack(alignment: .leading, spacing: 8) {
                 if isHydrating {
-                    if let switchingGroup {
-                        ProgressView("Switching to group \(switchingGroup + 1)…")
-                    } else if expectedSlots > 0 {
-                        ProgressView(value: Double(loadedSlots), total: Double(expectedSlots)) {
-                            Text("Syncing with Radio")
-                                .font(.subheadline.weight(.semibold))
-                        } currentValueLabel: {
-                            Text(retryAttempt > 1
-                                 ? "\(loadedSlots) of \(expectedSlots) slots · Retry \(retryAttempt - 1) of \(maxRetries - 1)"
-                                 : "\(loadedSlots) of \(expectedSlots) slots read")
-                                .font(.footnote.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    if expectedSlots > 0 {
+                        let count = switchingGroup.map { $0 == viewModel.activeRegionIndex ? loadedSlots : 0 } ?? loadedSlots
+                        let title = switchingGroup.map { "Reading Group \($0 + 1)" } ?? "Syncing with Radio"
+                        let progress = "\(count) of \(expectedSlots)"
+                        ProgressView(value: Double(count), total: Double(expectedSlots)) {
+                            ViewThatFits(in: .horizontal) {
+                                HStack {
+                                    Text(title).fixedSize()
+                                    Spacer()
+                                    Text(progress).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                                }
+                                VStack(alignment: .leading) {
+                                    Text(title)
+                                    Text(progress).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.subheadline)
+                        }
+                        .progressViewStyle(.linear)
+                        .accessibilityLabel(title)
+                        .accessibilityValue("\(progress) slots read")
+                        if retryAttempt > 1 {
+                            Text("Retry \(retryAttempt - 1) of \(maxRetries - 1)")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
                     } else {
                         ProgressView("Syncing with Radio…")
@@ -88,10 +100,7 @@ struct ChannelListView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(.bar)
-            .overlay(alignment: .bottom) { Divider() }
+            .padding(.vertical, 4)
             .accessibilityIdentifier("channelSyncStatus")
         }
     }
@@ -99,6 +108,7 @@ struct ChannelListView: View {
     var body: some View {
         ZStack {
             List {
+                if viewModel.regions.isEmpty { syncStatus }
                 if !viewModel.regions.isEmpty {
                     Section(header: Text("Current Memory Group")) {
                         Picker("Active Group", selection: Binding(
@@ -109,7 +119,9 @@ struct ChannelListView: View {
                                 Text("\(index+1).  \(region)").tag(index)
                             }
                         }
-                        .disabled(isHydrating || isImporting || isDocumentImporting)
+                        .disabled(isHydrating || radioManager.switchingRegion != nil || isImporting || isDocumentImporting)
+
+                        syncStatus
 
                         Button(action: { showRegions = true }) {
                             Label("Manage Group Names", systemImage: "pencil")
@@ -193,7 +205,6 @@ struct ChannelListView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) { syncStatus }
             .blur(radius: isImporting || isDocumentImporting || viewModel.isSaving ? 3 : 0)
 
             // Keep destructive actions blocked during import and save.
@@ -373,17 +384,25 @@ struct ChannelListView: View {
                 isImporting = false
                 return
             }
-            let channels = try parseCSV(csvString)
-
-            // Limit to 30 channels
-            let channelsToImport = Array(channels.prefix(30))
-
-            if let controller = radioManager.radioController, controller.deviceInfo.frequencyRangeCount > 0 {
-                _ = try await controller.getFrequencyRanges()
+            if let controller, try SlotChannelCSV.hasSlotHeader(csvString) {
+                let slotCount = min(30, controller.deviceInfo.channelCount)
+                let rows = try SlotChannelCSV.parse(csvString, slotCount: slotCount)
+                let initial = try await prepareChannelPlanReview(ChannelPlan(channels: [], notes: []))
+                let updates = try rows.map { row in
+                    guard let previous = initial.slots.first(where: { $0.channelID == row.id }) else {
+                        throw ChannelPlanError.invalid("Slot \(row.id + 1) could not be read. Retry the group sync first.")
+                    }
+                    return try row.applying(to: previous)
+                }
+                reviewedPlan = ChannelPlanReview(plan: ChannelPlan(channels: updates, notes: [], preservesSlots: true),
+                                                 controller: initial.controller, region: initial.region, groupName: initial.groupName,
+                                                 slots: initial.slots, ranges: initial.ranges)
+                isImporting = false
+                return
             }
-            importedDocumentChannels = channelsToImport
+            let channels = try parseCSV(csvString)
+            reviewedPlan = try await prepareChannelPlanReview(ChannelPlan(channels: channels, notes: []))
             isImporting = false
-            showDocumentImportPreview = true
 
         } catch {
             print("ChannelListView: Import error: \(error)")
@@ -573,14 +592,14 @@ struct ChannelListView: View {
     
     private func parseCSV(_ csvString: String) throws -> [Channel] {
         var channels: [Channel] = []
-        let lines = csvString.components(separatedBy: .newlines)
+        let lines = try SlotChannelCSV.records(csvString)
         
         guard lines.count > 1 else {
             throw CSVImportError.invalidFormat("File is empty or has no data rows")
         }
         
         // Parse header
-        let header = lines[0].components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let header = lines[0].map { $0.trimmingCharacters(in: .whitespaces) }
         
         // Find column indices
         guard let titleIdx = header.firstIndex(of: "title"),
@@ -604,10 +623,7 @@ struct ChannelListView: View {
         
         // Parse data rows
         for (index, line) in lines.dropFirst().enumerated() {
-            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmedLine.isEmpty else { continue }
-            
-            let values = trimmedLine.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let values = line.map { $0.trimmingCharacters(in: .whitespaces) }
             
             guard values.count >= header.count else {
                 print("Warning: Skipping row \(index + 2) - not enough columns")
@@ -659,7 +675,7 @@ struct ChannelListView: View {
                 fixedBandwidth: false,
                 fixedTxPower: false,
                 mute: mute == 1,
-                name: String(name.prefix(10))
+                name: ProtocolEncoder.channelNameForWire(name)
             )
             
             channels.append(channel)

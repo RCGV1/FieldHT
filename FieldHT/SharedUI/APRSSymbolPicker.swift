@@ -192,18 +192,8 @@ struct APRSSymbolImage: View {
         }
     }
 
-    private static let resourceBundle: Bundle = {
-        #if SWIFT_PACKAGE
-        if let url = Bundle.main.urls(forResourcesWithExtension: "bundle", subdirectory: nil)?
-            .first(where: { $0.lastPathComponent.hasSuffix("_FieldHTAPRSUI.bundle") }),
-           let packaged = Bundle(url: url) { return packaged }
-        if Bundle.main.bundleURL.pathExtension != "app" { return .module }
-        #endif
-        return .main
-    }()
-
     private var image: Image? {
-        let bundle = Self.resourceBundle
+        let bundle = RadioArtwork.resourceBundle
         guard let url = bundle.url(forResource: tocall, withExtension: "png", subdirectory: "APRSSymbols")
             ?? bundle.url(forResource: tocall, withExtension: "png") else { return nil }
         #if os(macOS)

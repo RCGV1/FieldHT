@@ -3,6 +3,7 @@ import Combine
 import CoreBluetooth
 import Foundation
 import XCTest
+import SwiftUI
 @testable import FieldHT
 
 @MainActor
@@ -15,15 +16,25 @@ private final class RadioLinkFixture: BLEConnection {
     var mismatchedChannelID: Int?
     var channelRecords = [Int: Channel]()
     var otherBankChannelRecords: [Int: [Int: Channel]] = [:]
+    var holdRegionWriteReadback = false
     var ignoreNextRegionChannelWrite = false
     private(set) var regionChannelWrites: [Data] = []
     var failedChannelSlots: Set<Int> = []
+    var fmReplies: [Data] = []
+    var fmWrites: [Data] = []
+    var volumeReply = Data([0, 7, 15])
+    var ignoreVolumeWrite = false
+    private(set) var volumeWrites = [UInt8]()
     var memorySlotCount: UInt8 = 2
     var supportsNoiseReduction = false
+    var powerReplies: [UInt8: Data] = [:]
+    private(set) var powerRequests: [UInt8] = []
     func selectMemorySlot(_ slot: UInt8) {
         status[1] = (status[1] & 0x0f) | ((slot & 0x0f) << 4)
         status[3] = (status[3] & 0xc3) | ((slot >> 4) << 2)
     }
+    var dropVFOReplies = false
+    var holdNextVFO = false
     var holdFirstChannelReply = false
     var holdFirstGroupNameReply = false
     private(set) var heldChannelReply: Data?
@@ -43,9 +54,21 @@ private final class RadioLinkFixture: BLEConnection {
     private(set) var regionNames = ["Group One", "Group Two"]
     private var startup = Data()
     private(set) var startupWriteCount = 0
+    private(set) var settingsReads = 0
     private var settingsBody = ProtocolEncoder.encodeSettings(.empty())
     private var beaconBody = ProtocolEncoder.encodeBeaconSettings(.empty())
     var ignoreNextBeaconWrite = false
+    var ignoreNextChannelWrite = false
+    var interruptBeforeReply: BasicCommand?
+    private(set) var generalWrites = 0
+    private(set) var beaconWrites = 0
+    var ignoreNextSettingsWrite = false
+    var rejectScanToggle = false
+    var ignoreScanToggle = false
+    var rejectExtendedBeacon = false
+    private(set) var scanToggleBodies: [Data] = []
+    private(set) var beaconSelectors: [UInt8] = []
+    private(set) var directChannelWrites: [Int] = []
     private var status = Data([0x81, 0, 0x60, 0])
 
     override func connect() async throws {
@@ -63,6 +86,14 @@ private final class RadioLinkFixture: BLEConnection {
         ready = false
         delegate?.connectionDidDisconnect(self, error: error)
         radioManager?.handleTransportDidDisconnect(error: error)
+    }
+
+    func publishFM(_ payload: Data) {
+        let event = ProtocolEncoder.encodeMessage(
+            commandGroup: .basic, command: BasicCommand.eventNotification.rawValue,
+            body: Data([EventType.radioStatusChanged.rawValue]) + payload
+        )
+        delegate?.connection(self, didReceiveData: event)
     }
 
     func publishHeadsetAudio(_ connected: Bool) {
@@ -85,18 +116,53 @@ private final class RadioLinkFixture: BLEConnection {
         settingsBody = ProtocolEncoder.encodeSettings(settings)
     }
 
+    func changeSettingsOnRadio(_ change: (inout Settings) -> Void) throws {
+        var settings = try ProtocolDecoder.decodeSettings(settingsBody)
+        change(&settings)
+        settingsBody = ProtocolEncoder.encodeSettings(settings)
+    }
+
+    func configureExtendedBeacon() {
+        beaconBody = Data(repeating: 0, count: 52)
+    }
+
     override func send(_ data: Data) throws {
         guard ready else { throw BLEError.notConnected }
         let request = try ProtocolDecoder.decodeMessage(data)
         guard let command = BasicCommand(rawValue: request.command) else { return }
         let response: Data
         switch command {
+        case .getVolume: response = volumeReply
+        case .setVolume:
+            guard request.body.count == 1, let level = request.body.first else { throw ProtocolError.invalidReply }
+            volumeWrites.append(level)
+            if !ignoreVolumeWrite && volumeReply.count == 3 { volumeReply[1] = level }
+            response = Data([0])
         case .getDevInfo: response = Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, memorySlotCount,
                                            supportsNoiseReduction ? 8 : 0])
-        case .readSettings: response = Data([0]) + settingsBody
+        case .readStatus:
+            guard request.body.count == 2, request.body.first == 0, let selector = request.body.last else {
+                throw ProtocolError.invalidReply
+            }
+            powerRequests.append(selector)
+            response = powerReplies[selector] ?? Data([ReplyStatus.notSupported.rawValue])
+        case .getPF: response = Data([0, 0x11, 24, 0x12, 25])
+        case .getPFActions: response = Data([0, 24, 25, 27, 28, 29, 30, 31, 32])
+        case .radioGetStatus:
+            response = fmReplies.isEmpty ? Data([0, 0x80, 0, 0x29, 0x0E]) : fmReplies.removeFirst()
+        case .radioSeekUp, .radioSeekDown, .radioSetFreq, .radioSetMode:
+            fmWrites.append(Data([UInt8(request.command)]) + request.body)
+            // The v147 dispatcher returns without a BASIC reply for either seek.
+            if command == .radioSeekUp || command == .radioSeekDown { return }
+            response = Data([0])
+        case .readSettings:
+            settingsReads += 1
+            response = Data([0]) + settingsBody
         case .writeSettings:
+            generalWrites += 1
             guard request.body.count == settingsBody.count else { throw ProtocolError.invalidReply }
-            settingsBody = request.body
+            if ignoreNextSettingsWrite { ignoreNextSettingsWrite = false }
+            else { settingsBody = request.body }
             response = Data([0])
         case .getHTStatus:
             if status[0] & 0x40 != 0 { transmittingStatusReads += 1 }
@@ -104,6 +170,11 @@ private final class RadioLinkFixture: BLEConnection {
         case .readRFCh:
             let slot = Int(request.body.first ?? 0)
             channelReads.append(slot)
+            if dropVFOReplies && [251, 252].contains(slot) { return }
+            if slot == 252 && holdNextVFO {
+                holdFirstChannelReply = true
+                holdNextVFO = false
+            }
             if failedChannelSlots.contains(slot) {
                 response = Data([ReplyStatus.invalidParameter.rawValue])
                 break
@@ -115,7 +186,9 @@ private final class RadioLinkFixture: BLEConnection {
             response = Data([0]) + ProtocolEncoder.encodeChannel(channel)
         case .writeRFCh:
             let channel = try ProtocolDecoder.decodeChannel(request.body)
-            channelRecords[channel.channelID] = channel
+            directChannelWrites.append(channel.channelID)
+            if ignoreNextChannelWrite { ignoreNextChannelWrite = false }
+            else { channelRecords[channel.channelID] = channel }
             response = Data([0, UInt8(channel.channelID)])
         case .writeRegionCh:
             guard request.body.count == 26, let region = request.body.first else {
@@ -123,6 +196,10 @@ private final class RadioLinkFixture: BLEConnection {
                 break
             }
             regionChannelWrites.append(request.body)
+            if holdRegionWriteReadback {
+                holdFirstChannelReply = true
+                holdRegionWriteReadback = false
+            }
             let channel = try ProtocolDecoder.decodeChannel(Data(request.body.dropFirst()))
             if ignoreNextRegionChannelWrite {
                 ignoreNextRegionChannelWrite = false
@@ -185,15 +262,42 @@ private final class RadioLinkFixture: BLEConnection {
             startupWriteCount += 1
             startup = request.body.count.isMultiple(of: 2) ? request.body : request.body + Data([0])
             response = Data([0])
-        case .readBSSSettings: response = Data([0]) + beaconBody
+        case .readBSSSettings:
+            let selector = request.body.first ?? 0
+            beaconSelectors.append(selector)
+            if selector == 3 && rejectExtendedBeacon {
+                response = Data([ReplyStatus.invalidParameter.rawValue])
+            } else {
+                response = Data([0]) + beaconBody.prefix(selector == 3 ? 52 : 50)
+            }
         case .writeBSSSettings:
+            beaconWrites += 1
             guard request.body.count == beaconBody.count else { throw ProtocolError.invalidReply }
             if ignoreNextBeaconWrite { ignoreNextBeaconWrite = false }
             else { beaconBody = request.body }
             response = Data([0])
         case .setTime: response = Data([0])
+        case .doProgFunc:
+            scanToggleBodies.append(request.body)
+            guard request.body == Data([0, 12]), !rejectScanToggle else {
+                response = Data([ReplyStatus.invalidParameter.rawValue])
+                break
+            }
+            if !ignoreScanToggle {
+                try changeSettingsOnRadio {
+                    $0.scan.toggle()
+                    if $0.scan { $0.doubleChannel = 0 }
+                    if $0.scan { status[0] |= 0x02 } else { status[0] &= ~0x02 }
+                }
+            }
+            response = Data([0])
         case .registerNotification: return
         default: response = Data([1])
+        }
+        if interruptBeforeReply == command {
+            interruptBeforeReply = nil
+            interrupt()
+            return
         }
         let reply = ProtocolEncoder.encodeMessage(commandGroup: .basic, command: request.command,
                                                   isReply: true, body: response)
@@ -221,6 +325,336 @@ private final class RadioLinkFixture: BLEConnection {
 
 @MainActor
 final class SimulatorReconnectTests: XCTestCase {
+    func testFMDelayedSeekAndTuneWithoutNotifications() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames.count == 2 }
+        let radio = try XCTUnwrap(manager.radioController)
+        let initial = Data([0, 0xC0, 0, 0x29, 0x0E])
+        let busy = Data([0, 0xD0, 0, 0x29, 0x0E])
+        let final = Data([0, 0xC0, 0, 0x23, 0xBE])
+        try await radio.refreshFMRadioStatus()
+        link.fmReplies = [initial, busy, final, final]
+        try await radio.seekFMRadio(up: true)
+        XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, 91.5)
+        link.fmReplies = [busy, initial, initial]
+        try await radio.seekFMRadio(up: false)
+        XCTAssertEqual(radio.fmRadioStatus?.isSeeking, false)
+        XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, 105.1)
+        link.fmReplies = [initial, final, final]
+        try await radio.tuneFMRadio(91.5)
+        XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, 91.5)
+        XCTAssertEqual(link.fmWrites, [Data([26, 0]), Data([27, 0]), Data([28, 0x23, 0xBE])])
+    }
+
+    func testFMPanelNotificationsWhileScreenIsVisible() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames.count == 2 }
+        let radio = try XCTUnwrap(manager.radioController)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.rootViewController = UIHostingController(rootView: NavigationStack { FMRadioView(controller: radio) })
+        window.makeKeyAndVisible()
+        try await waitUntil { radio.fmRadioStatus?.frequencyMHz == 105.1 }
+        // Stock BASIC 24 status bodies, also carried by event 8. Exercise rapid
+        // seek/stop pairs with malformed packets interleaved during rendering.
+        for i in 0..<100 {
+            let bytes: [UInt8] = i.isMultiple(of: 2) ? [0x23, 0xBE] : [0x28, 0xDC]
+            link.publishFM(Data([0xD0, 0] + bytes))
+            try await waitUntil { radio.fmRadioStatus?.isSeeking == true }
+            link.publishFM(Data([0xC0, 0, 0x23]))
+            link.publishFM(Data([0xC0, 0] + bytes))
+            try await waitUntil { radio.fmRadioStatus?.isSeeking == false }
+            XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, i.isMultiple(of: 2) ? 91.5 : 104.6)
+        }
+        link.publishFM(Data([0, 0, 0, 0]))
+        try await waitUntil { radio.fmRadioStatus?.isOn == false }
+        XCTAssertTrue(link.fmWrites.isEmpty)
+    }
+
+    func testFMRepeatedTuningAndPowerReadback() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames.count == 2 }
+        let radio = try XCTUnwrap(manager.radioController)
+        let off = Data([0, 0, 0, 0, 0])
+        link.fmReplies = [off]
+        try await radio.setFMRadioEnabled(true)
+        XCTAssertEqual(radio.fmRadioStatus?.isOn, true)
+        for _ in 0..<10 {
+            for frequency in [87.0, 91.5, 105.1, 108.0] {
+                link.fmReplies = [Data([0, 0x80, 0]) + (try RadioMaintenanceCodec.encodeFMFrequency(frequency))]
+                try await radio.tuneFMRadio(frequency)
+                XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, frequency)
+            }
+        }
+        link.fmReplies = [off]
+        try await radio.setFMRadioEnabled(false)
+        XCTAssertEqual(radio.fmRadioStatus?.isOn, false)
+        XCTAssertEqual(link.fmWrites.count, 42)
+        XCTAssertEqual(link.fmWrites.first, Data([25, 2]))
+        XCTAssertEqual(link.fmWrites.last, Data([25, 0]))
+    }
+
+    func testFMSeekInterruptionAndUnconfirmedTune() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames.count == 2 }
+        let radio = try XCTUnwrap(manager.radioController)
+        do {
+            try await radio.tuneFMRadio(91.5)
+            XCTFail("An ACK with unchanged readback must not report success")
+        } catch RadioMaintenanceError.fmUnconfirmed {}
+        let seek = Task { try await radio.seekFMRadio(up: false) }
+        try await waitUntil { link.fmWrites.count == 2 }
+        link.interrupt()
+        do { try await seek.value; XCTFail("Interrupted seek succeeded") } catch {}
+        XCTAssertEqual(link.fmWrites.count, 2)
+    }
+
+    func testFMInvalidAndMalformedReplies() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames.count == 2 }
+        let radio = try XCTUnwrap(manager.radioController)
+        for value in [Double.nan, .infinity, 63.99, 64, 86.99, 91.51, 91.59, 107.99, 108.01] {
+            do { try await radio.tuneFMRadio(value); XCTFail("Invalid FM frequency") } catch {}
+        }
+        XCTAssertTrue(link.fmWrites.isEmpty)
+        for reply in [Data(), Data([0]), Data([0, 0x80, 0, 0x29])] {
+            link.fmReplies = [reply]
+            do { try await radio.refreshFMRadioStatus(); XCTFail("Truncated FM reply") } catch {}
+        }
+        XCTAssertNil(radio.fmRadioStatus)
+    }
+
+    func testBatteryPercentageSurvivesUnsupportedVoltage() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        link.powerReplies[4] = Data([0, 0, 4, 82])
+        manager.connect(to: id)
+        try await waitUntil { link.powerRequests.contains(2) }
+        XCTAssertEqual(link.powerRequests.first, 4)
+        XCTAssertEqual(manager.batteryLevel, 82)
+        XCTAssertEqual(manager.batteryVoltage, 0)
+    }
+
+    func testBatteryZeroIsDistinctFromUnavailableAndResetsOnReconnect() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        XCTAssertNil(manager.batteryLevel)
+        link.powerReplies[4] = Data([0, 0, 4, 0])
+        manager.connect(to: id)
+        try await waitUntil { manager.batteryLevel == 0 && link.powerRequests.contains(2) }
+        XCTAssertEqual(manager.batteryVoltage, 0)
+        link.powerReplies[4] = Data([0, 0, 4, 100])
+        link.interrupt()
+        XCTAssertNil(manager.batteryLevel)
+        try await waitUntil { manager.isConnected && manager.batteryLevel == 100 }
+    }
+
+    func testBatteryInvalidPercentageStillShowsVoltage() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        link.powerReplies[4] = Data([0, 0, 4, 255])
+        link.powerReplies[2] = Data([0, 0, 2, 0x1c, 0xf2])
+        manager.connect(to: id)
+        try await waitUntil { manager.batteryVoltage == 7.410 }
+        XCTAssertNil(manager.batteryLevel)
+        link.interrupt()
+        XCTAssertEqual(manager.batteryVoltage, 0)
+    }
+
+    func testBatteryRetriesUnavailableInitialReading() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { link.powerRequests.contains(2) }
+        XCTAssertNil(manager.batteryLevel)
+        link.powerReplies[4] = Data([0, 0, 4, 61])
+        try await Task.sleep(for: .seconds(2))
+        try await waitUntil { manager.batteryLevel == 61 }
+        XCTAssertEqual(link.powerRequests.filter { $0 == 4 }.count, 2)
+    }
+
+    func testDirectMemoryAndVFOWritesRequireReadbackBeforePublishing() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        for slot in [1, 252] {
+            let original = try XCTUnwrap(radio.channel(channelID: slot))
+            var changed = original
+            changed.name = "VERIFIED"
+            link.ignoreNextChannelWrite = true
+            do {
+                try await radio.setChannel(changed)
+                XCTFail("A positive ACK alone must not publish the requested channel")
+            } catch RadioError.channelWriteUnconfirmed {}
+            XCTAssertEqual(radio.channel(channelID: slot), original)
+            try await radio.setChannel(changed)
+            XCTAssertEqual(radio.channel(channelID: slot)?.name, "VERIFIED")
+            XCTAssertEqual(link.channelRecords[slot]?.name, "VERIFIED")
+        }
+        XCTAssertEqual(link.directChannelWrites, [1, 1, 252, 252])
+    }
+
+    func testReviewedBatchCancellationConfirmsFirstSlotAndSkipsNext() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { link.releaseHeldChannelReply(); manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        let writes = try [0, 1].map { slot in
+            let original = try XCTUnwrap(radio.channel(channelID: slot))
+            var changed = original
+            changed.name = "NEW"
+            return ReviewedChannelWrite(previous: original, channel: changed)
+        }
+        link.holdRegionWriteReadback = true
+        let task = Task { try await radio.writeReviewedChannels(writes, inRegion: 0) }
+        try await waitUntil { link.heldChannelReply != nil }
+        task.cancel()
+        link.releaseHeldChannelReply()
+        do {
+            try await task.value
+            XCTFail("Cancellation must prevent the second slot from being written")
+        } catch ChannelPlanError.writeFailed(let confirmed, let slot, _) {
+            XCTAssertEqual(confirmed, 1)
+            XCTAssertEqual(slot, 1)
+        }
+        XCTAssertEqual(link.regionChannelWrites.count, 1)
+        XCTAssertEqual(radio.channel(channelID: 0)?.name, "NEW")
+        XCTAssertEqual(radio.channel(channelID: 1), writes[1].previous)
+        XCTAssertFalse(radio.isPerformingMaintenance)
+        try await radio.writeReviewedChannels([writes[1]], inRegion: 0)
+        XCTAssertEqual(link.regionChannelWrites.count, 2)
+        XCTAssertEqual(radio.channel(channelID: 1)?.name, "NEW")
+    }
+
+    func testChannelEditorWritesOnceAndWaitsForReadback() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let original = try await radio.memoryChannel(inRegion: 0, slot: 0)
+        var draft = original
+        draft.name = "NEW NAME"
+        link.ignoreNextChannelWrite = true
+        do {
+            _ = try await radio.saveChannelEdit(draft, replacing: original, inRegion: 0)
+            XCTFail("An acknowledged but ignored write must fail.")
+        } catch RadioError.channelWriteUnconfirmed {}
+        let confirmed = try await radio.saveChannelEdit(draft, replacing: original, inRegion: 0)
+        XCTAssertEqual(confirmed.name, draft.name)
+        XCTAssertEqual(link.directChannelWrites, [0, 0])
+        XCTAssertTrue(link.regionChannelWrites.isEmpty)
+        try await radio.setRegion(1)
+        do {
+            _ = try await radio.saveChannelEdit(draft, replacing: original, inRegion: 0)
+            XCTFail("An editor for another group must not write.")
+        } catch ChannelPlanError.radioChanged {}
+        XCTAssertEqual(link.directChannelWrites, [0, 0])
+    }
+
+    func testSettingsDraftPreservesAnIndependentHandsetChangeAndVerifiesTheEdit() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let original = radio.settings
+        var changed = original
+        changed.micGain = 3
+        changed.kissEnabled = true
+        try link.changeSettingsOnRadio { $0.disTone = true; $0.kissUploadTxMessage = true }
+        try await radio.setSettings(changed, basedOn: original)
+        let verified = radio.settings
+        XCTAssertTrue(verified.disTone && verified.kissEnabled && verified.kissUploadTxMessage)
+        XCTAssertEqual(verified.micGain, 3)
+        link.ignoreNextSettingsWrite = true
+        do {
+            try await radio.updateSettings { $0.micGain = 5 }
+            XCTFail("An ignored settings write must fail.")
+        } catch ProtocolError.decodeError {}
+        XCTAssertEqual(radio.settings.micGain, 3)
+    }
+
+    func testCustomRadioLocationWritesAndClearsOnlyTheEnableBit() async throws {
+        let (manager, link, id) = makeFixture()
+        try link.changeSettingsOnRadio { $0.rawExtensionData = Data(repeating: 0, count: 6) }
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let location = try XCTUnwrap(RadioCustomLocation(latitude: -37.5, longitude: -122.5))
+        try await radio.updateSettings { RadioCustomLocation.apply(location, to: &$0) }
+        XCTAssertTrue(radio.settings.useCustomLocation)
+        XCTAssertEqual(RadioCustomLocation(settings: radio.settings), location)
+        let coordinates = radio.settings.rawExtensionData
+        try await radio.updateSettings { $0.disTone.toggle() }
+        XCTAssertEqual(radio.settings.rawExtensionData, coordinates)
+        try await radio.updateSettings { RadioCustomLocation.apply(nil, to: &$0) }
+        XCTAssertFalse(radio.settings.useCustomLocation)
+        XCTAssertEqual(radio.settings.rawExtensionData, coordinates)
+    }
+
+    func testMemoryScanRequiresConfirmedStatusAndRestoresDualWatch() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let enabled = try await manager.setScanningAndVerify(true)
+        XCTAssertTrue(enabled)
+        XCTAssertTrue(manager.isScanning)
+        let stopped = try await manager.setScanningAndVerify(false)
+        XCTAssertFalse(stopped)
+        XCTAssertFalse(manager.isScanning)
+        XCTAssertEqual(manager.radioController?.settings.doubleChannel, 1)
+        link.rejectScanToggle = true
+        do {
+            _ = try await manager.setScanningAndVerify(true)
+            XCTFail("A rejected scan request must fail.")
+        } catch ProtocolError.commandFailed(.invalidParameter, _) {}
+        link.rejectScanToggle = false
+        link.ignoreScanToggle = true
+        do {
+            _ = try await manager.setScanningAndVerify(true)
+            XCTFail("An acknowledgment without scan status must never succeed.")
+        } catch ProtocolError.decodeError {}
+        XCTAssertFalse(manager.isScanning)
+        XCTAssertEqual(link.scanToggleBodies, Array(repeating: Data([0, 12]), count: 4))
+    }
+
+    func testV147BeaconRequestsExtendedLayoutThenFallsBackOnRejection() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        link.configureExtendedBeacon()
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        var draft = try await radio.getBeaconSettings()
+        XCTAssertEqual(draft.micEType, 0)
+        draft.micEType = 14
+        draft.smartBeaconMaximumInterval = 12
+        let confirmed = try await radio.setBeaconSettings(draft)
+        XCTAssertEqual(confirmed.micEType, 14)
+        XCTAssertEqual(confirmed.smartBeaconMaximumInterval, 12)
+        link.rejectExtendedBeacon = true
+        let shorter = try await radio.getBeaconSettings()
+        XCTAssertNil(shorter.micEType)
+        XCTAssertEqual(Array(link.beaconSelectors.suffix(2)), [3, 2])
+    }
+
     func testNoiseReductionVisibilityAndStoredBitFollowTheConnectedRadio() async throws {
         let (manager, link, id) = makeFixture()
         defer { manager.disconnect() }
@@ -606,6 +1040,333 @@ final class SimulatorReconnectTests: XCTestCase {
         }
     }
 
+    func testOfflineScreensRenderWithoutChannelWrites() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        link.configureExtendedBeacon()
+        var memory = Channel.empty(channelID: 0)
+        memory.name = "W1AW"
+        memory.rxFreq = 146.52
+        memory.txFreq = 146.52
+        memory.txDisable = true
+        link.channelRecords[0] = memory
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        var beacon = try await radio.getBeaconSettings()
+        beacon.packetFormat = .aprs
+        beacon.aprsCallsign = "N0CALL"
+        beacon.aprsSymbol = "/>"
+        beacon.micEType = 7
+        _ = try await radio.setBeaconSettings(beacon)
+        let channels = ChannelViewModel()
+        channels.setRadioController(radio)
+        let settings = SettingsViewModel()
+        settings.setRadioController(radio)
+        XCTAssertEqual(channels.selectableMemories.map(\.channelID), [0])
+        let review = ChannelPlanReview(plan: ChannelPlan(channels: [memory], notes: []),
+                                       controller: radio, region: 0, groupName: "Group One",
+                                       slots: manager.channels, ranges: nil)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let screens: [(String, AnyView)] = [
+            ("Radio", AnyView(RadioControlView())),
+            ("Channels", AnyView(ChannelListView(radioController: radio))),
+            ("Groups", AnyView(RegionManagementView(viewModel: channels))),
+            ("Channel", AnyView(ChannelDetailView(channel: memory, viewModel: channels))),
+            ("Selection", AnyView(ChannelSelectionView(viewModel: channels, selectedID: 0, onSelect: { _ in }))),
+            ("VFO", AnyView(VFOEditSheet(channel: memory, onUpdate: { _ in }))),
+            ("Import", AnyView(AIImportPreviewSheet(channels: [memory], onImport: { _ in }))),
+            ("Review", AnyView(ReviewedChannelPlanView(review: review, onWrite: { _ in }))),
+            ("Settings", AnyView(SettingsView())),
+            ("Setup", AnyView(RepeaterBookSettingsView(hasToken: .constant(false)))),
+            ("Saved", AnyView(RepeaterBookSettingsView(hasToken: .constant(true)))),
+            ("Startup", AnyView(StartupTextEditor(read: radio.readStartupText, saveWithColor: radio.saveStartupText))),
+            ("Beacon", AnyView(BeaconSettingsView())),
+            ("Scan", AnyView(ScanSettingsView())),
+            ("Advanced", AnyView(AdvancedFrequencyScanView())),
+            ("Tools", AnyView(RadioToolsView(controller: radio))),
+            ("Layout", AnyView(RadioControlCustomizationView())),
+            ("Speaker", AnyView(SpeakerMicView(viewModel: settings))),
+            ("Buttons", AnyView(PFSettingsView(radioController: radio, viewModel: settings))),
+            ("FM", AnyView(FMRadioView(controller: radio)))
+        ]
+        for (name, screen) in screens {
+            let root = NavigationStack { screen }
+                .environmentObject(manager)
+                .environmentObject(RadioControlLayoutStore.shared)
+            window.rootViewController = UIHostingController(rootView: root)
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .milliseconds(300))
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true), name)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCTAssertEqual(settings.pfConfig?.pf.count, 2)
+        XCTAssertEqual(radio.fmRadioStatus?.frequencyMHz, 105.10)
+        XCTAssertTrue(link.directChannelWrites.isEmpty)
+        XCTAssertTrue(link.regionWrites.isEmpty)
+        XCTAssertTrue(link.volumeWrites.isEmpty)
+        XCTAssertTrue(link.frequencyModeWrites.isEmpty)
+    }
+
+    func testStaleBeaconEditorPreservesNewPrivacySettingsOnRadio() async throws {
+        let (manager, _, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        var draft = try await radio.getBeaconSettings()
+        draft.shouldShareLocation = true
+        draft.allowPositionCheck = true
+        draft.locationShareInterval = 300
+        draft = try await radio.setBeaconSettings(draft)
+        var privacy = draft
+        privacy.shouldShareLocation = false
+        privacy.allowPositionCheck = false
+        privacy.locationShareInterval = 0
+        _ = try await radio.setBeaconSettings(privacy)
+        draft.beaconMessage = "TEST"
+        let actual = try await radio.setBeaconSettings(draft)
+        XCTAssertFalse(actual.shouldShareLocation)
+        XCTAssertFalse(actual.allowPositionCheck)
+        XCTAssertEqual(actual.locationShareInterval, 0)
+        XCTAssertEqual(actual.beaconMessage, "TEST")
+    }
+
+    func testShortcutsAwaitRadioAndRejectInvalidSelections() async throws {
+        let (manager, link, id) = makeFixture()
+        let old = RadioIntentBridge.shared.manager
+        RadioIntentBridge.shared.manager = manager
+        defer { RadioIntentBridge.shared.manager = old; manager.disconnect() }
+        var memory = Channel.empty(channelID: 1)
+        memory.rxFreq = 146.52
+        memory.name = "LOCAL"
+        link.channelRecords[1] = memory
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        let zones = try await ZoneQuery().entities(for: ["-1", "0", "1", "2", "invalid"])
+        XCTAssertEqual(zones.map(\.id), ["0", "1"])
+        let memories = try await ChannelQuery().entities(for: ["0", "1", "252"])
+        XCTAssertEqual(memories.map(\.id), ["1"])
+        let channel = SwitchChannelIntent()
+        channel.channel = try XCTUnwrap(memories.first)
+        channel.slot = .b
+        _ = try await channel.perform()
+        XCTAssertEqual(radio.settings.channelB, 1)
+        let vfo = EnterVFOModeIntent()
+        vfo.slot = .a
+        _ = try await vfo.perform()
+        XCTAssertEqual(radio.settings.channelA, 252)
+        let squelch = SetSquelchIntent()
+        squelch.level = 5
+        link.ignoreNextSettingsWrite = true
+        do {
+            _ = try await squelch.perform()
+            XCTFail("An ignored write must not be announced as successful.")
+        } catch ProtocolError.decodeError {}
+        _ = try await squelch.perform()
+        XCTAssertEqual(radio.settings.squelchLevel, 5)
+        let power = SetPowerSavingIntent()
+        power.enabled = true
+        _ = try await power.perform()
+        XCTAssertTrue(radio.settings.powerSavingMode)
+        let dual = SetDualWatchIntent()
+        dual.enabled = true
+        _ = try await dual.perform()
+        XCTAssertEqual(radio.settings.doubleChannel, ChannelType.a.toProtocolValue())
+        let zone = SwitchZoneIntent()
+        zone.zone = try XCTUnwrap(zones.last)
+        _ = try await zone.perform()
+        XCTAssertEqual(manager.activeRegionIndex, 1)
+        XCTAssertNil(manager.switchingRegion)
+        do {
+            _ = try await channel.perform()
+            XCTFail("A shortcut must not select an unrelated slot in another group.")
+        } catch RadioError.invalidChannelID {}
+    }
+
+    func testInterruptedSavesNeverReplayAfterReconnect() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        for command in [BasicCommand.readSettings, .writeSettings, .writeBSSSettings] {
+            let radio = try XCTUnwrap(manager.radioController)
+            let originalSession = radio.sessionID
+            var draft = radio.settings
+            draft.squelchLevel = 7
+            var beacon = try await radio.getBeaconSettings()
+            beacon.beaconMessage = "CHECK"
+            link.interruptBeforeReply = command
+            do {
+                if command == .writeBSSSettings {
+                    _ = try await radio.setBeaconSettings(beacon)
+                } else {
+                    try await radio.setSettings(draft)
+                }
+                XCTFail("A lost reply must not confirm a save")
+            } catch {
+                XCTAssertNil(link.interruptBeforeReply)
+            }
+            try await waitUntil { manager.isConnected && manager.radioController?.sessionID != originalSession }
+            let reconnected = try XCTUnwrap(manager.radioController)
+            XCTAssertEqual(link.generalWrites, command == .readSettings ? 0 : 1)
+            XCTAssertEqual(link.beaconWrites, command == .writeBSSSettings ? 1 : 0)
+            if command == .readSettings {
+                XCTAssertNotEqual(reconnected.settings.squelchLevel, 7)
+            } else {
+                XCTAssertEqual(reconnected.settings.squelchLevel, 7)
+            }
+            let readback = try await reconnected.getBeaconSettings()
+            XCTAssertEqual(readback.beaconMessage, command == .writeBSSSettings ? "CHECK" : "")
+        }
+    }
+
+    func testConsecutiveGroupSwitchesWithReconnectAndSettingsChanges() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        link.memorySlotCount = 30
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        for n in 0..<10 {
+            let group = 1 - manager.activeRegionIndex
+            let previous = manager.radioController?.sessionID
+            manager.setRegion(group)
+            if n == 3 || n == 6 {
+                try await waitUntil { manager.activeRegionIndex == group && (manager.groupProgress?.read ?? 0) >= 5 }
+                link.interrupt()
+                try await waitUntil { manager.isConnected && manager.radioController?.sessionID != previous &&
+                    manager.radioController?.regionNames == ["Group One", "Group Two"] }
+            }
+            try await waitUntil { manager.switchingRegion == nil && manager.channels.count == 32 }
+            XCTAssertEqual(manager.activeRegionIndex, group)
+            XCTAssertFalse(manager.isBusy)
+            XCTAssertEqual(Set(manager.channels.map(\.channelID)), Set(Array(0..<30) + [251, 252]))
+            let radio = try XCTUnwrap(manager.radioController)
+            try await radio.updateSettings { $0.squelchLevel = n }
+            XCTAssertEqual(radio.settings.squelchLevel, n)
+        }
+        XCTAssertEqual(link.regionWrites.count, 10)
+    }
+
+    func testSettingsReturnKeepsPendingEditAndReflectsReconnect() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let model = SettingsViewModel()
+        let reads = link.settingsReads
+        model.setRadioController(radio)
+        var draft = try XCTUnwrap(model.settings)
+        for _ in 0..<5 { model.setRadioController(radio) }
+        XCTAssertEqual(link.settingsReads, reads)
+        draft.micGain = 4
+        model.updateSettings(draft)
+        model.setRadioController(radio)
+        XCTAssertEqual(model.settings?.micGain, 4)
+        try await waitUntil { radio.settings.micGain == 4 && !model.isSaving }
+        let session = radio.sessionID
+        let beforeReconnect = link.settingsReads
+        try link.changeSettingsOnRadio { $0.micGain = 6 }
+        link.interrupt()
+        try await waitUntil { manager.isConnected && manager.radioController?.sessionID != session }
+        model.setRadioController(manager.radioController)
+        XCTAssertEqual(model.settings?.micGain, 6)
+        XCTAssertEqual(link.settingsReads, beforeReconnect + 1)
+        model.setRadioController(nil)
+        XCTAssertNil(model.settings)
+    }
+
+    func testRadioControlDoesNotBlockAfterLastMemoryWhileVFOIsPending() async throws {
+        let (manager, link, id) = makeFixture()
+        link.memorySlotCount = 30
+        defer { link.releaseHeldChannelReply(); manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let start = link.channelReads.count
+        link.holdNextVFO = true
+        manager.setRegion(1)
+        try await waitUntil { link.heldChannelReply != nil }
+        XCTAssertEqual(manager.activeRegionIndex, 1)
+        XCTAssertEqual(manager.channels.filter { $0.channelID < 30 }.count, 30)
+        XCTAssertEqual(manager.groupProgress?.read, 30)
+        XCTAssertFalse(manager.isReadingGroupMemories)
+        XCTAssertFalse(manager.isBusy, "A delayed VFO reply must not disable Radio Control")
+        link.releaseHeldChannelReply()
+        try await waitUntil { manager.channels.count == 32 && manager.switchingRegion == nil && !manager.isBusy }
+        XCTAssertEqual(link.channelReads.count - start, 32)
+    }
+
+    func testRadioControlMissingVFORepliesAllowAnotherGroupSwitch() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        link.dropVFOReplies = true
+        manager.setRegion(1)
+        manager.setRegion(0)
+        XCTAssertTrue(manager.isReadingGroupMemories)
+        try await waitUntil { link.channelReads.last == 252 && manager.activeRegionIndex == 1 }
+        let start = ContinuousClock.now
+        try await waitUntil { manager.switchingRegion == nil }
+        print("Group switch with both VFO replies dropped finished after \(ContinuousClock.now - start) from first VFO request.")
+        XCTAssertEqual(link.regionWrites, [1])
+        XCTAssertFalse(manager.isBusy)
+        link.dropVFOReplies = false
+        manager.setRegion(0)
+        try await waitUntil { manager.activeRegionIndex == 0 && manager.switchingRegion == nil }
+        XCTAssertEqual(link.regionWrites, [1, 0])
+        XCTAssertEqual(manager.channels.count, 4)
+    }
+
+    func testRadioControlDisconnectClearsPendingGroupSwitch() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { link.releaseHeldChannelReply(); manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        link.holdFirstChannelReply = true
+        manager.setRegion(1)
+        try await waitUntil { link.heldChannelReply != nil }
+        XCTAssertTrue(manager.isReadingGroupMemories)
+        manager.disconnect()
+        XCTAssertNil(manager.switchingRegion)
+        XCTAssertFalse(manager.isBusy)
+    }
+
+    func testGroupProgressExcludesCachedRowsAndFailedSlots() async throws {
+        let (manager, link, id) = makeFixture()
+        link.memorySlotCount = 30
+        defer { link.releaseHeldChannelReply(); manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        try await radio.setRegion(1)
+        let model = ChannelViewModel()
+        model.setRadioController(radio)
+        link.holdFirstChannelReply = true
+        link.failedChannelSlots = [11]
+        let returning = Task { try await radio.setRegion(0) }
+        try await waitUntil { link.heldChannelReply != nil && model.activeRegionIndex == 0 }
+        XCTAssertTrue(model.channels.isEmpty)
+        link.releaseHeldChannelReply()
+        try await returning.value
+        model.loadChannels()
+        XCTAssertEqual(model.channels.filter { $0.channelID < 30 }.count, 29)
+        XCTAssertNil(model.channel(withID: 11))
+        link.failedChannelSlots = []
+        let reads = link.channelReads.count
+        try await radio.hydrateChannels(refreshRegionNames: false, missingOnly: true)
+        XCTAssertEqual(Array(link.channelReads.dropFirst(reads)), [11])
+    }
+
     func testChannelSyncReturnsWithGroupNamesStillPending() async throws {
         let (manager, link, id) = makeFixture()
         link.memorySlotCount = 30
@@ -712,6 +1473,96 @@ final class SimulatorReconnectTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testRejectedScanPreservesSatelliteRestoreOwnership() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let owner = UUID()
+        try await radio.setFreqModeParameters(rxMHz: 145.8, txMHz: 145.99, satelliteOwner: owner)
+        _ = try await radio.getFrequencyScanStatus()
+        link.nextFrequencyModeRejection = .invalidParameter
+        do {
+            try await radio.setFrequencyScan(frequencyMHz: 146.52, mode: .scanDown, step: .fiveKHz,
+                                             rxSubAudio: nil, txSubAudio: nil)
+            XCTFail("A rejected scan must surface")
+        } catch ProtocolError.commandFailed(let status, _) {
+            XCTAssertEqual(status, .invalidParameter)
+        }
+        try await radio.leaveOwnedSatelliteMode(owner: owner)
+        XCTAssertEqual(link.frequencyModeWrites, [.satellite, .scanDown, .off])
+        let restored = try ProtocolDecoder.decodeFrequencyModeStatus(XCTUnwrap(link.frequencyModeBodies.last))
+        XCTAssertEqual(restored.rxMHz, 146.52, accuracy: 0.000_001)
+    }
+
+    func testFrequencyModeRejectsOverflowAfterRoundingToHertz() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let tooHigh = 1073.7418239
+        for (rx, tx) in [(tooHigh, 145.99), (145.8, tooHigh)] {
+            do {
+                try await radio.setFreqModeParameters(rxMHz: rx, txMHz: tx)
+                XCTFail("The rounded frequency must fit in 30 bits")
+            } catch ProtocolError.decodeError {}
+        }
+        do {
+            try await radio.setFrequencyScan(frequencyMHz: tooHigh, mode: .scanUp, step: .fiveKHz,
+                                             rxSubAudio: nil, txSubAudio: nil)
+            XCTFail("The rounded scan frequency must fit in 30 bits")
+        } catch ProtocolError.decodeError {}
+        XCTAssertTrue(link.frequencyModeWrites.isEmpty)
+    }
+
+    func testCancelledRenameWhileWaitingForChannelsReleasesGroupLock() async throws {
+        let (manager, link, id) = makeFixture()
+        link.holdFirstChannelReply = true
+        defer { link.releaseHeldChannelReply(); manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected && link.heldChannelReply != nil }
+        let radio = try XCTUnwrap(manager.radioController)
+        var started = false
+        let rename = Task {
+            started = true
+            try await radio.setRegionName(1, name: "CANCEL")
+        }
+        try await waitUntil { started }
+        rename.cancel()
+        link.releaseHeldChannelReply()
+        do {
+            try await rename.value
+            XCTFail("A cancelled rename must stop before sending anything")
+        } catch is CancellationError {}
+        XCTAssertEqual(link.regionNames, ["Group One", "Group Two"])
+        XCTAssertTrue(link.regionWrites.isEmpty)
+        manager.setRegion(1)
+        try await waitUntil { manager.activeRegionIndex == 1 && manager.switchingRegion == nil }
+        XCTAssertEqual(link.regionWrites, [1])
+    }
+
+    func testLostConnectionDuringGroupConfirmationCannotRestoreIntoNewSession() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        let radio = try XCTUnwrap(manager.radioController)
+        let session = radio.sessionID
+        manager.setRegion(1)
+        try await waitUntil { link.regionWrites == [1] }
+        link.interrupt()
+        try await waitUntil { manager.isConnected && manager.radioController?.sessionID != session }
+        try await waitUntil { manager.radioController?.regionNames == ["Group One", "Group Two"] }
+        XCTAssertNil(manager.switchingRegion)
+        XCTAssertEqual(manager.activeRegionIndex, 1)
+        XCTAssertEqual(link.regionWrites, [1])
+        manager.setRegion(0)
+        try await waitUntil { manager.activeRegionIndex == 0 && manager.switchingRegion == nil }
+        XCTAssertEqual(link.regionWrites, [1, 0])
     }
 
     func testScanRejectionAndLostAcknowledgmentKeepDifferentOutcomes() async throws {
@@ -982,6 +1833,69 @@ final class SimulatorReconnectTests: XCTestCase {
         XCTAssertEqual(restored.txMHz, 146.52, accuracy: 0.000_001)
     }
 
+
+    func testVerifiedVolumeScalesAgainstReportedLimitAndRejectsMissingReadback() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let before = try await radio.volume()
+        XCTAssertEqual(before, 47)
+        for (request, expected) in [(50, 53), (0, 0), (100, 100)] {
+            let actual = try await radio.setVolume(request)
+            XCTAssertEqual(actual, expected)
+        }
+        XCTAssertEqual(link.volumeWrites, [8, 0, 15])
+        link.ignoreVolumeWrite = true
+        do {
+            try await radio.setVolume(0)
+            XCTFail("An ACK alone cannot confirm a volume change.")
+        } catch ProtocolError.decodeError(_) {}
+        link.ignoreVolumeWrite = false
+        for malformed in [Data([0]), Data([0, 8]), Data([0, 0, 0])] {
+            link.volumeReply = malformed
+            do {
+                try await radio.setVolume(100)
+                XCTFail("No write should occur without a valid volume range.")
+            } catch ProtocolError.invalidReply {}
+        }
+        XCTAssertEqual(link.volumeWrites, [8, 0, 15, 0])
+        link.volumeReply = Data([0, 127, 15])
+        let repaired = try await radio.setVolume(20)
+        XCTAssertEqual(repaired, 20)
+        XCTAssertEqual(link.volumeWrites.last, 3)
+    }
+
+    func testGPSActionsUseFreshRadioStateAndWeatherSkipsInvalidChoices() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        try link.changeSettingsOnRadio {
+            $0.positioningSystem = 12
+            $0.noaaCh = 14
+            $0.wxMode = 3
+            $0.rawExtensionData = Data(repeating: 0, count: 6)
+        }
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let model = SettingsViewModel()
+        model.setRadioController(radio)
+        XCTAssertEqual(model.settings?.gpsMode, .on)
+        model.updateNoaaCh(7)
+        model.updateWxMode(3)
+        XCTAssertEqual(model.settings?.noaaCh, 14)
+        try link.changeSettingsOnRadio { $0.useCustomLocation = true }
+        model.updateGPSOn(false)
+        try await waitUntil { !model.isSaving }
+        XCTAssertEqual(radio.settings.gpsMode, .off)
+        XCTAssertEqual(radio.settings.noaaCh, 14)
+        XCTAssertEqual(radio.settings.wxMode, 3)
+        model.updateGPSOn(true)
+        try await waitUntil { !model.isSaving }
+        XCTAssertEqual(radio.settings.positioningSystem, 7)
+        XCTAssertFalse(radio.settings.useCustomLocation)
+    }
 
     private func makeFixture() -> (RadioManager, RadioLinkFixture, UUID) {
         let id = UUID()

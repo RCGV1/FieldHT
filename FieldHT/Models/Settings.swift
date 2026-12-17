@@ -61,6 +61,64 @@ public struct Settings: Codable, Equatable {
     /// Bytes after the fixed settings prefix, retained so custom location data is not overwritten.
     public var rawExtensionData: Data
     
+    /// Merge the fields edited in a draft onto the latest settings from the radio.
+    func applyEdits(from baseline: Settings, to latest: inout Settings) {
+        func apply<Value: Equatable>(_ key: WritableKeyPath<Settings, Value>) {
+            if self[keyPath: key] != baseline[keyPath: key] {
+                latest[keyPath: key] = self[keyPath: key]
+            }
+        }
+        apply(\.channelA)
+        apply(\.channelB)
+        apply(\.scan)
+        apply(\.aghfpCallMode)
+        apply(\.doubleChannel)
+        apply(\.squelchLevel)
+        apply(\.tailElim)
+        apply(\.autoRelayEn)
+        apply(\.autoPowerOn)
+        apply(\.keepAghfpLink)
+        apply(\.micGain)
+        apply(\.txHoldTime)
+        apply(\.txTimeLimit)
+        apply(\.localSpeaker)
+        apply(\.btMicGain)
+        apply(\.adaptiveResponse)
+        apply(\.disTone)
+        apply(\.powerSavingMode)
+        apply(\.autoPowerOff)
+        apply(\.autoShareLocCh)
+        apply(\.hmSpeaker)
+        apply(\.positioningSystem)
+        apply(\.timeOffset)
+        apply(\.useFreqRange2)
+        apply(\.pttLock)
+        apply(\.leadingSyncBitEn)
+        apply(\.pairingAtPowerOn)
+        apply(\.screenTimeout)
+        apply(\.imperialUnit)
+        apply(\.wxMode)
+        apply(\.noaaCh)
+        apply(\.vfo1TxPowerX)
+        apply(\.vfo2TxPowerX)
+        apply(\.disDigitalMute)
+        apply(\.signalingEccEn)
+        apply(\.chDataLock)
+        apply(\.kissTxDelay)
+        apply(\.kissTxTail)
+        apply(\.voxEnabled)
+        apply(\.voxLevel)
+        apply(\.disableBluetoothMic)
+        apply(\.voxDelay)
+        apply(\.noiseSuppressionEnabled)
+        apply(\.reservedAlarmVolume)
+        apply(\.useCustomLocation)
+        apply(\.gpwplUploadEnabled)
+        apply(\.vfo1ModFreqX)
+        apply(\.kissEnabled)
+        apply(\.kissUploadTxMessage)
+    }
+
     public init(
         channelA: Int,
         channelB: Int,
@@ -224,5 +282,65 @@ public struct Settings: Codable, Equatable {
 
     public static func clampedScreenTimeout(_ value: Int) -> Int {
         min(max(value, 0), maxScreenTimeout)
+    }
+}
+
+public enum RadioGPSMode: String, Sendable {
+    case off = "Off", on = "On", custom = "Custom Location"
+}
+
+public extension Settings {
+    /// UV-Pro v147 menu 224 gives the custom flag precedence over the receiver field.
+    var gpsMode: RadioGPSMode {
+        if useCustomLocation { return .custom }
+        return positioningSystem == 0 ? .off : .on
+    }
+
+    /// Only explicit On/Off actions canonicalize the receiver field. Keep stored coordinates.
+    mutating func setGPSOn(_ enabled: Bool) {
+        positioningSystem = enabled ? 7 : 0
+        useCustomLocation = false
+    }
+
+    /// Stock WX1 through WX7 menu order, not ascending frequency order.
+    static let weatherFrequenciesKHz = [162550, 162400, 162475, 162425, 162450, 162500, 162525]
+}
+
+/// Custom coordinates stored by the v147 radio in the six settings extension bytes.
+public struct RadioCustomLocation: Equatable, Sendable {
+    public let latitude: Double
+    public let longitude: Double
+
+    public init?(latitude: Double, longitude: Double) {
+        guard (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+
+    public init?(settings: Settings) {
+        let bytes = Array(settings.rawExtensionData)
+        guard bytes.count == 6 else { return nil }
+        func read(_ offset: Int) -> Double {
+            let bits = (Int(bytes[offset]) << 16) | (Int(bytes[offset + 1]) << 8) | Int(bytes[offset + 2])
+            return Double(bits & 0x80_0000 == 0 ? bits : bits - 0x100_0000) / 30_000
+        }
+        self.init(latitude: read(0), longitude: read(3))
+    }
+
+    public static func isAvailable(firmware: Int, settings: Settings?) -> Bool {
+        firmware == 147 && settings?.rawExtensionData.count == 6
+    }
+
+    public static func apply(_ location: Self?, to settings: inout Settings) {
+        guard settings.rawExtensionData.count == 6 else { return }
+        settings.useCustomLocation = location != nil
+        if let location {
+            let coordinates = [location.latitude, location.longitude]
+            let bytes = coordinates.flatMap { value in
+                let scaled = Int((value * 30_000).rounded())
+                return [16, 8, 0].map { UInt8(truncatingIfNeeded: scaled >> $0) }
+            }
+            settings.rawExtensionData = Data(bytes)
+        }
     }
 }

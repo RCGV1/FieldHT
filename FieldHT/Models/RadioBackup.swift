@@ -17,11 +17,14 @@ public struct RadioBackup: Codable {
     public let beaconPayload: Data?
     public let aprsPath: String?
     public let programmableButtons: PFConfig?
+    public let activeRegion: Int?
+    public let startupTextRecord: Data?
 
     public init(device: DeviceInfo, regions: [Region], vfoChannels: [Channel], settingsPayload: Data,
-                beaconPayload: Data?, aprsPath: String?, programmableButtons: PFConfig?) {
+                beaconPayload: Data?, aprsPath: String?, programmableButtons: PFConfig?,
+                activeRegion: Int? = nil, startupTextRecord: Data? = nil) {
         format = "fieldht-radio-backup"
-        version = 1
+        version = 2
         createdAt = .now
         self.device = device
         self.regions = regions
@@ -30,6 +33,8 @@ public struct RadioBackup: Codable {
         self.beaconPayload = beaconPayload
         self.aprsPath = aprsPath
         self.programmableButtons = programmableButtons
+        self.activeRegion = activeRegion
+        self.startupTextRecord = startupTextRecord
     }
 
     public func encoded() throws -> Data {
@@ -49,7 +54,7 @@ public struct RadioBackup: Codable {
     }
 
     public func validate(for target: DeviceInfo) throws {
-        guard format == "fieldht-radio-backup", version == 1 else { throw RadioBackupError.invalidFile("Unsupported backup format or version.") }
+        guard format == "fieldht-radio-backup", (1...2).contains(version) else { throw RadioBackupError.invalidFile("Unsupported backup format or version.") }
         guard device.vendorID == target.vendorID, device.productID == target.productID,
               device.hardwareVersion == target.hardwareVersion, device.firmwareVersion == target.firmwareVersion,
               device.regionCount == target.regionCount, device.channelCount == target.channelCount else {
@@ -68,9 +73,16 @@ public struct RadioBackup: Codable {
             guard region.name.utf8.count <= 10, region.channels.count == slotIDs.count,
                   Set(region.channels.map(\.channelID)) == slotIDs else { throw RadioBackupError.invalidFile("Incomplete or duplicate memory slots.") }
         }
-        let vfoIDs: Set<Int> = device.supportsVFO ? [251, 252] : []
-        guard vfoChannels.count == vfoIDs.count, Set(vfoChannels.map(\.channelID)) == vfoIDs else {
-            throw RadioBackupError.invalidFile("Incomplete VFO memories.")
+        let vfoIDs = Set(vfoChannels.map(\.channelID))
+        guard vfoIDs.isSubset(of: [251, 252]), vfoIDs.count == vfoChannels.count else {
+            throw RadioBackupError.invalidFile("Invalid or duplicate VFO memories.")
+        }
+        if let activeRegion, !(0..<device.regionCount).contains(activeRegion) {
+            throw RadioBackupError.invalidFile("Invalid active memory group.")
+        }
+        if let startupTextRecord {
+            guard StartupText.supports(firmwareVersion: target.firmwareVersion) else { throw RadioBackupError.incompatibleRadio }
+            _ = try StartupText(record: startupTextRecord)
         }
         for channel in regions.flatMap(\.channels) + vfoChannels {
             guard channel.name.utf8.count <= 10, channel.rxFreq.isFinite, channel.txFreq.isFinite,
@@ -81,7 +93,7 @@ public struct RadioBackup: Codable {
             for tone in [channel.rxSubAudio, channel.txSubAudio].compactMap({ $0 }) {
                 switch tone {
                 case .dcs(let code):
-                    guard (0...511).contains(code.n) else { throw RadioBackupError.invalidFile("Invalid DCS code.") }
+                    guard (1..<6700).contains(code.n) else { throw RadioBackupError.invalidFile("Invalid DCS code.") }
                 case .frequency(let hz):
                     guard hz.isFinite, (0...327.67).contains(hz) else { throw RadioBackupError.invalidFile("Invalid tone.") }
                 }

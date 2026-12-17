@@ -31,6 +31,11 @@ public enum PTTReleaseMode: String, CaseIterable {
     case aprs = "APRS"
     case rogerBeep = "Roger Beep"
 
+    /// Keep a legacy stored value visible, but never introduce its APRS bit on older firmware.
+    public static func choices(firmwareVersion: Int, current: PTTReleaseMode?) -> [PTTReleaseMode] {
+        allCases.filter { $0 != .aprs || firmwareVersion >= 138 || current == .aprs }
+    }
+
     fileprivate var bits: UInt16 {
         switch self {
         case .none: 0x0000
@@ -235,6 +240,60 @@ extension BeaconSettings {
             throw BeaconSaveError.invalid("A beacon message can use up to 18 UTF-8 bytes.")
         }
         return settings
+    }
+
+    public static func micETypeLabel(_ type: Int, firmwareVersion: Int) -> String {
+        guard (0...14).contains(type) else { return "Current setting (\(type))" }
+        guard firmwareVersion == 147 else { return "Type \(type)" }
+        let standard = ["Off Duty", "En Route", "In Service", "Returning", "Committed", "Special", "Priority"]
+        if type < standard.count { return "M\(type) · \(standard[type])" }
+        if type == 7 { return "Emergency" }
+        return "C\(type - 8) · Custom-\(type - 8)"
+    }
+
+    /// Apply only edits made since the editor opened. Never restore a stale sharing
+    /// policy when saving a message, icon or other independent change.
+    public func mergingChanges(from baseline: BeaconSettings, into latest: BeaconSettings) throws -> BeaconSettings {
+        var merged = latest
+        func apply<T: Equatable>(_ key: WritableKeyPath<BeaconSettings, T>) {
+            if self[keyPath: key] != baseline[keyPath: key] {
+                merged[keyPath: key] = self[keyPath: key]
+            }
+        }
+        apply(\.packetFormat)
+        apply(\.maxFwdTimes)
+        apply(\.timeToLive)
+        apply(\.sendPwrVoltage)
+        apply(\.allowPositionCheck)
+        apply(\.aprsSSID)
+        apply(\.micEEnabled)
+        apply(\.micEType)
+        apply(\.smartBeaconMaximumInterval)
+        apply(\.bssUserID)
+        apply(\.pttReleaseIDInfo)
+        apply(\.beaconMessage)
+        apply(\.aprsSymbol)
+        apply(\.aprsCallsign)
+        if pttReleaseBits != baseline.pttReleaseBits { merged.applyPTTReleaseBits(pttReleaseBits) }
+
+        let sharingEdited = shouldShareLocation != baseline.shouldShareLocation ||
+            smartBeaconEnabled != baseline.smartBeaconEnabled ||
+            locationShareInterval != baseline.locationShareInterval
+        if sharingEdited {
+            let turnedOff = baseline.shouldShareLocation && !shouldShareLocation
+            if !turnedOff && (latest.shouldShareLocation != baseline.shouldShareLocation ||
+                latest.smartBeaconEnabled != baseline.smartBeaconEnabled ||
+                latest.locationShareInterval != baseline.locationShareInterval) &&
+                (latest.shouldShareLocation != shouldShareLocation ||
+                 latest.smartBeaconEnabled != smartBeaconEnabled ||
+                 latest.locationShareInterval != locationShareInterval) {
+                throw BeaconSaveError.invalid("Location sharing changed on the radio. Reload before changing its timing.")
+            }
+            merged.shouldShareLocation = shouldShareLocation
+            merged.smartBeaconEnabled = smartBeaconEnabled
+            merged.locationShareInterval = locationShareInterval
+        }
+        return try merged.validatedForWriting().preservingWireFormat(of: latest)
     }
 
     /// Use the latest frame's size and opaque bits when serializing a draft.

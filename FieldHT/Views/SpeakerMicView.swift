@@ -104,9 +104,6 @@ struct SpeakerMicView: View {
         Group {
             if !radioManager.isConnected {
                 NotConnectedView()
-            } else if viewModel.isLoading {
-                ProgressView("Loading accessory settings...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if viewModel.settings != nil {
                 Form {
                     Section {

@@ -13,7 +13,8 @@ final class RadioFoundryATTTests: XCTestCase {
 
     func testReadsLiveRadioFoundryThroughFirmwareATT() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["FIELDHT_LIVE_RADIOFOUNDRY_ATT"] == "1")
-        let client = RadioFoundryATTClient()
+        let port = ProcessInfo.processInfo.environment["FIELDHT_RADIOFOUNDRY_ATT_PORT"] ?? "8774"
+        let client = RadioFoundryATTClient(port: try XCTUnwrap(UInt16(port)))
         try await client.connect()
         let state = try await client.readState()
         XCTAssertGreaterThan(state.frequencyHz, 0)

@@ -131,7 +131,7 @@ public class ChannelViewModel: ObservableObject {
         // Observe status (region) changes as well?
         // RadioController typically updates state on events.
         
-        eventHandler = controller.addEventHandler { [weak self] event in
+        eventHandler = controller.addEventHandler { [weak self, weak controller] _ in
             Task { @MainActor [weak self, weak controller] in
                 guard let self, let controller, self.radioController === controller else { return }
                 
@@ -153,40 +153,14 @@ public class ChannelViewModel: ObservableObject {
         }
     }
     
-    /// Update a channel
-    public func updateChannel(_ channel: Channel) {
-        guard let radioController = radioController else { return }
-        
+    func saveChannelEdit(_ draft: Channel, replacing original: Channel, inRegion region: Int, on controller: RadioController) async throws {
+        guard radioController === controller, !isSaving else { throw ChannelPlanError.radioChanged }
         isSaving = true
-        errorMessage = nil
-        
-        Task {
-            do {
-                // 1. Save channel details
-                try await radioController.setChannel(channel)
-                
-                // 2. Assign channel to current active region (User Request)
-                print("ChannelViewModel: Auto-assigning Ch \(channel.channelID) to Region \(self.activeRegionIndex)")
-                try await radioController.assignChannelToRegion(
-                    regionID: self.activeRegionIndex,
-                    channelID: channel.channelID
-                )
-                
-                await MainActor.run {
-                    self.isSaving = false
-                    // Update list from controller (which updated local state)
-                    self.channels = radioController.channelsForCurrentRegion
-                    self.activeRegionIndex = self.clampedRegionIndex(radioController.status.currRegion, regionCount: self.regions.count)
-                }
-            } catch {
-                await MainActor.run {
-                    isSaving = false
-                    errorMessage = "Failed to save channel: \(error.localizedDescription)"
-                }
-            }
-        }
+        defer { isSaving = false }
+        _ = try await controller.saveChannelEdit(draft, replacing: original, inRegion: region)
+        loadChannels()
     }
-    
+
     /// Delete a channel by replacing it with a default empty channel
     public func deleteChannel(_ channel: Channel) {
         guard let radioController = radioController else { return }
@@ -273,6 +247,10 @@ public class ChannelViewModel: ObservableObject {
     // MARK: - Reorder & Insert
 
     /// Regular memory channels (excluding VFO slots at 251/252), sorted by slot.
+    var selectableMemories: [Channel] {
+        regularChannels.filter { $0.rxFreq > 0 }
+    }
+
     public var regularChannels: [Channel] {
         channels.filter { $0.channelID < 250 }.sorted { $0.channelID < $1.channelID }
     }
@@ -388,8 +366,10 @@ public class ChannelViewModel: ObservableObject {
     /// Rename region
     public func renameRegion(_ index: Int, name: String) {
         #if DEBUG
+        #if DEBUG
         let hexString = name.data(using: .utf8)?.map { String(format: "%02x", $0) }.joined() ?? "nil"
         print("DEBUG: Renaming region \(index) to '\(name)' (hex: \(hexString))")
+        #endif
         #endif
 
         guard let radioController = radioController else { return }

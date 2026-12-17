@@ -67,6 +67,7 @@ struct RadioControlView: View {
                     .contentShape(Rectangle())
                 }
                 .pickerStyle(.menu)
+                .disabled(radioManager.switchingRegion != nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
                 .background(Color(.secondarySystemBackground))
@@ -75,6 +76,26 @@ struct RadioControlView: View {
                         .stroke(Color.black.opacity(0.06), lineWidth: 1)
                 )
                 .cornerRadius(12)
+
+                if let group = radioManager.switchingRegion, let progress = radioManager.groupProgress {
+                    if progress.total > 0 && progress.read < progress.total {
+                        ProgressView(value: Double(progress.read), total: Double(progress.total)) {
+                            HStack {
+                                Text("Reading Group \(group + 1)")
+                                Spacer()
+                                Text("\(progress.read) of \(progress.total)").monospacedDigit()
+                            }
+                        }
+                        .progressViewStyle(.linear)
+                        .accessibilityLabel("Reading Group \(group + 1)")
+                        .accessibilityValue("\(progress.read) of \(progress.total) slots read")
+                        .font(.subheadline)
+                    } else {
+                        Text("Updating VFO frequencies…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } else {
                 HStack(spacing: 10) {
                     Text("--.")
@@ -255,12 +276,17 @@ struct RadioControlView: View {
             memoryGroupSection
         case .monitorMode:
             dualMonitorToggle
+                .disabled(radioManager.isReadingGroupMemories)
         case .primaryChannels:
             vfoSection
+                .disabled(radioManager.isReadingGroupMemories ||
+                          (radioManager.switchingRegion != nil && (radioManager.isVFOA || radioManager.isVFOB)))
         case .quickActions:
             quickTogglesSection
+                .disabled(radioManager.isReadingGroupMemories)
         case .channelNavigation:
             channelNavigationSection
+                .disabled(radioManager.isReadingGroupMemories)
         case .squelch:
             squelchSection
         case .signalMeter:
@@ -349,6 +375,7 @@ struct RadioControlView: View {
             if radioManager.isConnected {
                 ScrollView {
                     mainContent
+                        .disabled(radioManager.isBusy)
                 }
                 .background(
                     LinearGradient(
@@ -366,7 +393,6 @@ struct RadioControlView: View {
             }
         }
         .navigationTitle("Radio Control")
-        .disabled(radioManager.isBusy)
         .navigationDestination(isPresented: $showingSatellitePlanner) {
             SatelliteTrackingView()
                 .environmentObject(radioManager)
@@ -406,8 +432,8 @@ struct RadioControlView: View {
 
         if controller.state == nil {
             try? await controller.hydrate()
-        } else if controller.channelsForCurrentRegion.isEmpty {
-            _ = try? await controller.hydrateChannels(refreshRegionNames: false)
+        } else if radioManager.switchingRegion == nil && controller.channelsForCurrentRegion.isEmpty {
+            _ = try? await controller.hydrateChannels(refreshRegionNames: false, missingOnly: true)
         }
 
         viewModel.loadChannels()
@@ -557,9 +583,15 @@ struct VFOControl: View {
                         .font(.caption)
                         .foregroundColor(.orange)
 
-                    Text(String(format: "%.5f MHz", vfoFrequency))
-                        .font(.system(size: 24, weight: .bold, design: .monospaced))
-                        .foregroundColor(.primary)
+                    if vfoChannel != nil {
+                        Text(String(format: "%.5f MHz", vfoFrequency))
+                            .font(.system(size: 24, weight: .bold, design: .monospaced))
+                            .foregroundColor(.primary)
+                    } else {
+                        Text("Frequency unavailable")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 } else if let channel = selectedChannel {
                     Text(channel.name.isEmpty
                          ? "Channel \(channel.channelID + 1)"
@@ -600,6 +632,7 @@ struct VFOControl: View {
                     .foregroundColor(.white)
                     .cornerRadius(8)
             }
+            .disabled(isVFO && vfoChannel == nil)
             .sheet(isPresented: $showingEditSheet) {
                 if isVFO, let channel = vfoChannel {
                     VFOEditSheet(channel: channel, onUpdate: onUpdateChannel)

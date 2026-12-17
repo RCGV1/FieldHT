@@ -14,7 +14,11 @@ struct BLECaptureFileInfo: Identifiable {
 actor BLECaptureStore {
     static let shared = BLECaptureStore()
     static let defaultsKey = "com.fieldHT.debug.bleCapture"
+    #if DEBUG
     static let defaultEnabled = true
+    #else
+    static let defaultEnabled = false
+    #endif
 
     private let maxBytes: Int = 5 * 1024 * 1024
     private let fileName = "fieldht_ble_capture.jsonl"
@@ -115,7 +119,7 @@ actor BLECaptureStore {
     }
 
     private func append(entry: [String: Any]) {
-        guard let url = currentLogURL() else { return }
+        guard Self.isEnabled, let url = currentLogURL() else { return }
         let fm = FileManager.default
 
         if !fm.fileExists(atPath: url.path) {

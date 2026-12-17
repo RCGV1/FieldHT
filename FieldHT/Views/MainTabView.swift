@@ -23,7 +23,7 @@ struct MainTabView: View {
                 RadioControlView(openConnect: { page = .connect })
             }
             .tabItem {
-                Label("Radio", systemImage: "radio")
+                Label("Radio", image: "UVProOutline")
             }
             .tag(Page.radio)
 

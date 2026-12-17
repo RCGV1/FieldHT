@@ -2,6 +2,22 @@ import XCTest
 @testable import FieldHT
 
 final class RepeaterBookServiceTests: XCTestCase {
+    func testOnlyAuthorizationErrorsSuggestManagingTokens() {
+        XCTAssertTrue(RepeaterBookError.missingAPIToken.needsTokenReview)
+        for status in [401, 403] {
+            XCTAssertTrue(RepeaterBookError.apiError(statusCode: status).needsTokenReview)
+        }
+        XCTAssertFalse(RepeaterBookError.rateLimited.needsTokenReview)
+        XCTAssertFalse(RepeaterBookError.apiError(statusCode: 503).needsTokenReview)
+    }
+
+    func testTokenPasteBoundaries() {
+        XCTAssertEqual(RepeaterBookCredential.normalized("  rbuapp_fixture\n"), "rbuapp_fixture")
+        for invalid in ["", "rbuapp_", "rbuapp_one two", "rbuapp_a\nb", "other_fixture"] {
+            XCTAssertNil(RepeaterBookCredential.normalized(invalid))
+        }
+    }
+
     override func tearDown() {
         MockRepeaterBookProtocol.requestHandler = nil
         super.tearDown()

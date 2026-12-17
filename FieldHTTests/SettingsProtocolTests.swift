@@ -2,6 +2,94 @@ import XCTest
 @testable import FieldHT
 
 final class SettingsProtocolTests: XCTestCase {
+    func testStockMicETypeLabelsDistinguishEmergencyAndReserved() {
+        let names = (0...15).map { BeaconSettings.micETypeLabel($0, firmwareVersion: 147) }
+        XCTAssertEqual(Set(names).count, 16)
+        XCTAssertEqual(names[7], "Emergency")
+        XCTAssertEqual(names[8], "C0 · Custom-0")
+        XCTAssertEqual(names[14], "C6 · Custom-6")
+        XCTAssertEqual(names[15], "Current setting (15)")
+        XCTAssertEqual(BeaconSettings.micETypeLabel(7, firmwareVersion: 146), "Type 7")
+    }
+
+    func testMessageOnlyEditNeverRestoresHandsetLocationSharing() throws {
+        for length in [46, 50, 52] {
+            var bytes = Data(repeating: 0, count: length)
+            bytes[1] = 0x10
+            bytes[3] = 30
+            let baseline = try ProtocolDecoder.decodeBeaconSettings(bytes)
+            XCTAssertTrue(baseline.shouldShareLocation)
+            var draft = baseline
+            draft.beaconMessage = "TEST"
+            bytes[1] = 0
+            bytes[3] = 0
+            let latest = try ProtocolDecoder.decodeBeaconSettings(bytes)
+            let merged = try draft.mergingChanges(from: baseline, into: latest)
+            let encoded = ProtocolEncoder.encodeBeaconSettings(merged)
+            XCTAssertEqual(encoded.count, length)
+            let actual = try ProtocolDecoder.decodeBeaconSettings(encoded)
+            XCTAssertEqual(actual.beaconMessage, "TEST")
+            XCTAssertFalse(actual.shouldShareLocation)
+            XCTAssertEqual(actual.locationShareInterval, 0)
+            try merged.confirmReadback(actual)
+            draft.locationShareInterval = 60
+            XCTAssertThrowsError(try draft.mergingChanges(from: baseline, into: latest))
+            var changed = baseline
+            changed.locationShareInterval = 90
+            let off = try latest.mergingChanges(from: baseline, into: changed)
+            XCTAssertFalse(off.shouldShareLocation)
+            XCTAssertEqual(off.locationShareInterval, 0)
+        }
+    }
+
+    func testV147GPSAndWeatherPreserveRawValuesAndOnlyEditVerifiedBits() throws {
+        XCTAssertEqual(Settings.weatherFrequenciesKHz, [162550, 162400, 162475, 162425, 162450, 162500, 162525])
+        let location = try XCTUnwrap(RadioCustomLocation(latitude: -37.5, longitude: -122.5))
+        for value in UInt8(0)...15 {
+            for custom in [false, true] {
+                var raw = Data(repeating: 0, count: 22)
+                raw[6] = 0xC3 | (value << 2)
+                raw[10] = 0xC3 | (value << 2)
+                raw[15] = custom ? 0xFF : 0xFB
+                let settings = try ProtocolDecoder.decodeSettings(raw)
+                XCTAssertEqual(settings.gpsMode, custom ? .custom : (value == 0 ? .off : .on))
+                XCTAssertEqual(settings.noaaCh, Int(value))
+                XCTAssertEqual(settings.wxMode, 3)
+                let other = try ProtocolEncoder.patchSettingsPayload(raw) { $0.disTone.toggle() }
+                for index in [6, 10, 15] { XCTAssertEqual(other[index], raw[index]) }
+                for enabled in [true, false] {
+                    var expected = raw
+                    expected[6] = enabled ? 0xDF : 0xC3
+                    expected[15] &= 0xFB
+                    let actual = try ProtocolEncoder.patchSettingsPayload(raw) { $0.setGPSOn(enabled) }
+                    XCTAssertEqual(actual, expected)
+                }
+                let patched = try ProtocolEncoder.patchSettingsPayload(raw) { RadioCustomLocation.apply(location, to: &$0) }
+                XCTAssertEqual(patched[6], raw[6])
+                XCTAssertEqual(patched[15], 0xFF)
+                XCTAssertEqual(try ProtocolDecoder.decodeSettings(patched).gpsMode, .custom)
+                for channel in Settings.weatherFrequenciesKHz.indices {
+                    for mode in 0...2 {
+                        var expected = raw
+                        expected[10] = UInt8((mode << 6) | (channel << 2) | 3)
+                        let actual = try ProtocolEncoder.patchSettingsPayload(raw) {
+                            $0.wxMode = mode
+                            $0.noaaCh = channel
+                        }
+                        XCTAssertEqual(actual, expected)
+                    }
+                }
+            }
+        }
+    }
+
+    func testAPRSReleaseModeRequiresFirmware138UnlessAlreadyStored() {
+        XCTAssertFalse(PTTReleaseMode.choices(firmwareVersion: 137, current: .id).contains(.aprs))
+        XCTAssertFalse(PTTReleaseMode.choices(firmwareVersion: 137, current: nil).contains(.aprs))
+        XCTAssertTrue(PTTReleaseMode.choices(firmwareVersion: 137, current: .aprs).contains(.aprs))
+        XCTAssertEqual(PTTReleaseMode.choices(firmwareVersion: 138, current: nil), PTTReleaseMode.allCases)
+    }
+
     func testV147DeviceInfoNoiseReductionBitIsIndependentOfSmartBeacon() throws {
         var payload = Data([0x06, 0x01, 0x04, 0x01, 0x00, 0x93, 0xd0, 0x68, 0x1e, 0x54])
         let stock = try ProtocolDecoder.decodeDeviceInfo(payload)

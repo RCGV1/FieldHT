@@ -25,6 +25,7 @@ final class MacOfflineRadio: MacSessionTransport {
     private var channels: [Int: [Int: Channel]] = [:]
     private var settings = Settings.empty()
     var supportsNoiseReduction = false
+    var supportsNOAA = false
     private var beacon: BeaconSettings
     var ignoreNextBeaconWrite = false
     var ignoreNextStartupWrite = false
@@ -39,7 +40,8 @@ final class MacOfflineRadio: MacSessionTransport {
 
     init(supportsAudio: Bool = false,
          startupRecord: Data = Data([0x12, 0x34, 0x56, 0x78]) + Data("K06CNT".utf8),
-         beaconBodyLength: Int = 50) {
+         beaconBodyLength: Int = 50, settingsExtension: Data = Data()) {
+        settings.rawExtensionData = settingsExtension
         self.supportsAudio = supportsAudio
         self.startupRecord = startupRecord
         var initial = BeaconSettings.empty()
@@ -162,7 +164,7 @@ final class MacOfflineRadio: MacSessionTransport {
                 remainingRejectedDeviceInfoReads -= 1
                 return Data([4])
             }
-            return Data([0, 1, 0, 1, 1, 0, 147, 0xc0, 0x20, 64, supportsNoiseReduction ? 8 : 0])
+            return Data([0, 1, 0, 1, 1, 0, 147, 0xc0, supportsNOAA ? 0x28 : 0x20, 64, supportsNoiseReduction ? 8 : 0])
         case .readSettings: return Data([0]) + ProtocolEncoder.encodeSettings(settings)
         case .writeSettings:
             settings = try ProtocolDecoder.decodeSettings(body)

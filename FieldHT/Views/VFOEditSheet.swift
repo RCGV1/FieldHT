@@ -4,6 +4,7 @@ struct VFOEditSheet: View {
     let channel: Channel
     let onUpdate: (Channel) -> Void
     @Environment(\.dismiss) var dismiss
+    @EnvironmentObject private var radioManager: RadioManager
 
     @State private var rxFreqString: String
     @State private var txFreqString: String
@@ -71,7 +72,7 @@ struct VFOEditSheet: View {
                     }
 
                     Picker("TX Power", selection: $txPower) {
-                        ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
+                        ForEach(ChannelTransmitPower.choices(supportsMedium: radioManager.radioController?.deviceInfo.supportsMediumPower != false, current: channel.transmitPower), id: \.self) { power in
                             Text(power.rawValue).tag(power)
                         }
                     }

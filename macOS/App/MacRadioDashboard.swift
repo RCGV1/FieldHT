@@ -1,4 +1,5 @@
 import SwiftUI
+import FieldHTAPRSUI
 import FieldHTProtocol
 import FieldHTMacCore
 
@@ -157,7 +158,7 @@ private struct MacChannelCard: View {
                         .font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 4)
                         .background((vfo ? MacTheme.orange : Color.blue).opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
                 }
-                .buttonStyle(.plain).disabled(busy || session.deviceInfo?.supportsVFO != true)
+                .buttonStyle(.plain).disabled(busy || !session.canTryVFO)
                 .accessibilityLabel(vfo ? "Switch Channel \(side.rawValue) to memory mode" : "Switch Channel \(side.rawValue) to VFO mode")
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -169,6 +170,10 @@ private struct MacChannelCard: View {
                         .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
                     Text(channel.txDisable ? "Receive only" : String(format: "TX %.5f MHz", channel.txFreq))
                         .font(.caption).foregroundStyle(.secondary)
+                    if session.deviceInfo?.firmwareVersion == 147, channel.reverseFrequency == true {
+                        Label("Reverse Frequency", systemImage: "arrow.left.arrow.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
                     ProgressView("Loading channel...").controlSize(.small)
                 }
@@ -246,7 +251,7 @@ struct MacDisconnectedView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 24) {
-                Image(systemName: "radio").font(.system(size: 42, weight: .light)).foregroundStyle(.secondary)
+                RadioArtwork.handheld.resizable().scaledToFit().frame(width: 48, height: 48).foregroundStyle(.secondary)
                     .frame(width: 96, height: 96).background(Color(nsColor: .controlBackgroundColor), in: Circle())
                 VStack(spacing: 6) {
                     Text("FieldHT").font(.largeTitle.bold())

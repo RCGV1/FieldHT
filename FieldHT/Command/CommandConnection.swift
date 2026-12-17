@@ -36,7 +36,9 @@ public class CommandConnection: BLEConnectionDelegate {
 
     private func logUnknownPacket(prefix: String, message: ProtocolMessage) {
         let label = commandLabel(commandGroup: message.commandGroup, command: message.command)
+        #if DEBUG
         print("\(prefix) label=\(label) reply=\(message.isReply) body=\(hexString(message.body))")
+        #endif
         guard BLECaptureStore.isEnabled else { return }
         Task {
             await BLECaptureStore.shared.recordNote(category: "unknown_packet", message: prefix, fields: [
@@ -153,7 +155,9 @@ public class CommandConnection: BLEConnectionDelegate {
     
     public func connection(_ connection: BLEConnection, didReceiveData data: Data) {
         let hex = hexString(data)
+        #if DEBUG
         print("[BLE-RX] Raw (\(data.count) bytes): \(hex)")
+        #endif
 
         queue.async {
             self.handleReceivedData(data, hex: hex)
@@ -164,7 +168,9 @@ public class CommandConnection: BLEConnectionDelegate {
         do {
             let message = try ProtocolDecoder.decodeMessage(data)
             let label = commandLabel(commandGroup: message.commandGroup, command: message.command)
+            #if DEBUG
             print("[BLE-RX] Decoded -> Reply: \(message.isReply), \(label), Body: \(message.body.map { String(format: "%02hhx", $0) }.joined())")
+            #endif
             if BLECaptureStore.isEnabled {
                 Task {
                     await BLECaptureStore.shared.recordNote(category: "protocol_message", message: "Decoded protocol message", fields: [
@@ -204,7 +210,9 @@ public class CommandConnection: BLEConnectionDelegate {
             } else if message.commandGroup == .basic && message.command == BasicCommand.eventNotification.rawValue {
                 print("[EVENT] Received event notification, body: \(message.body.map { String(format: "%02hhx", $0) }.joined())")
                 let event = try decodeEvent(message: message)
+                #if DEBUG
                 print("[EVENT] Decoded event: \(event)")
+                #endif
                 for handler in eventHandlers.values {
                     handler(event)
                 }
@@ -213,7 +221,9 @@ public class CommandConnection: BLEConnectionDelegate {
             }
         } catch {
             let header = data.prefix(4)
+            #if DEBUG
             print("[BLE-DECODE-ERR] error=\(error) raw=\(hex) header=\(hexString(header))")
+            #endif
             if BLECaptureStore.isEnabled {
                 Task {
                     await BLECaptureStore.shared.recordNote(category: "decode_error", message: "Failed to decode BLE payload", fields: [
@@ -436,7 +446,9 @@ public class CommandConnection: BLEConnectionDelegate {
             }
             let bodyData = message.body.dropFirst(1) // Skip reply_status byte
             let channel = try ProtocolDecoder.decodeChannel(bodyData)
+            #if DEBUG
             print("[BLE-RX] Decoded Channel: \(channel)")
+            #endif
             return .channel(channel)
             
         case (.basic, BasicCommand.writeRFCh.rawValue):
@@ -453,7 +465,9 @@ public class CommandConnection: BLEConnectionDelegate {
             }
             let bodyData = message.body.dropFirst(1) // Skip reply_status byte
             let settings = try ProtocolDecoder.decodeSettings(bodyData)
+            #if DEBUG
             print("[BLE-RX] Decoded Settings: \(settings)")
+            #endif
             return .settings(settings)
             
         case (.basic, BasicCommand.writeSettings.rawValue):
@@ -462,6 +476,10 @@ public class CommandConnection: BLEConnectionDelegate {
                 return .error(replyStatus, "Failed to set settings")
             }
             return .success
+
+        case (.basic, BasicCommand.setIsDigitalSignal.rawValue), (.basic, BasicCommand.doProgFunc.rawValue):
+            let replyStatus = try decodeReplyStatus(message.body)
+            return replyStatus == .success ? .success : .error(replyStatus, "The radio rejected the command.")
 
         case (.basic, BasicCommand.setHTOnOff.rawValue):
             let replyStatus = try decodeReplyStatus(message.body)
@@ -622,7 +640,9 @@ public class CommandConnection: BLEConnectionDelegate {
                 return .error(replyStatus, "Failed to get PF actions")
             }
             let bodyData = Data(message.body.dropFirst(1))
+            #if DEBUG
             print("[BLE-PF-ACTIONS] raw=\(hexString(bodyData))")
+            #endif
             if BLECaptureStore.isEnabled {
                 Task {
                     await BLECaptureStore.shared.recordNote(category: "pf_actions", message: "Decoded PF actions payload", fields: [
@@ -637,16 +657,11 @@ public class CommandConnection: BLEConnectionDelegate {
             guard replyStatus == .success else {
                 return .error(replyStatus, "Failed to get volume")
             }
-            let bodyData = message.body.dropFirst(1)
-            guard let firstByte = bodyData.first else {
-                print("[BLE-WARN] Volume response empty after status byte")
-                return .volume(0)
+            let data = message.body.dropFirst()
+            guard data.count == 2, let level = data.first, let maximum = data.last, maximum > 0 else {
+                throw ProtocolError.invalidReply
             }
-            // Radio returns 0-255, convert to 0-100 for iOS
-            let radioVolume = Int(firstByte)
-            let iosVolume = (radioVolume * 100) / 255
-            print("[BLE-RX] Volume: radio=\(radioVolume), ios=\(iosVolume)")
-            return .volume(iosVolume)
+            return .volume(level: level, maximum: maximum)
 
         case (.basic, BasicCommand.setVolume.rawValue):
             let replyStatus = try decodeReplyStatus(message.body)
@@ -683,7 +698,9 @@ public class CommandConnection: BLEConnectionDelegate {
         let eventTypeRaw = try stream.readInt(8)
         guard let eventType = EventType(rawValue: UInt8(eventTypeRaw)) else {
             let rawEventData = Data(message.body.dropFirst())
+            #if DEBUG
             print("[BLE-UNKNOWN-EVENT] type=\(eventTypeRaw) body=\(hexString(rawEventData))")
+            #endif
             if BLECaptureStore.isEnabled {
                 Task {
                     await BLECaptureStore.shared.recordNote(category: "unknown_event", message: "Unknown event type", fields: [
@@ -734,7 +751,9 @@ public class CommandConnection: BLEConnectionDelegate {
             return .frequencyModeStatus(try ProtocolDecoder.decodeFrequencyModeStatus(eventData))
             
         default:
+            #if DEBUG
             print("[BLE-EVENT-RAW] type=\(eventType) body=\(hexString(eventData))")
+            #endif
             if BLECaptureStore.isEnabled {
                 Task {
                     await BLECaptureStore.shared.recordNote(category: "raw_event", message: "Known event with undecoded payload", fields: [
@@ -759,8 +778,10 @@ public class CommandConnection: BLEConnectionDelegate {
     ) async throws -> RadioMessage {
         return try await replySequencer.withPermit {
             let requestID = UUID()
+            #if DEBUG
             let hexBody = body.map { String(format: "%02hhx", $0) }.joined()
             print("[BLE-TX] Sending -> Grp: \(commandGroup), Cmd: \(command), Body: \(hexBody)")
+            #endif
 
             return try await withCheckedThrowingContinuation { continuation in
                 queue.async {
@@ -846,11 +867,16 @@ public class CommandConnection: BLEConnectionDelegate {
     }
     
     public func getChannel(_ channelID: Int) async throws -> Channel {
+        try await getChannel(channelID, timeout: 5)
+    }
+
+    func getChannel(_ channelID: Int, timeout: TimeInterval) async throws -> Channel {
         let body = ProtocolEncoder.encodeReadChannel(channelID)
         let reply = try await sendCommandAndWaitForReply(
             commandGroup: .basic,
             command: BasicCommand.readRFCh.rawValue,
-            body: body
+            body: body,
+            timeout: timeout
         )
         
         guard case .reply(.channel(let channel)) = reply else {
@@ -939,8 +965,19 @@ public class CommandConnection: BLEConnectionDelegate {
         try requireSuccess(reply)
     }
 
-    public func seekFMRadio(up: Bool) async throws {
+    public func seekFMRadio(up: Bool, expectsReply: Bool = true) async throws {
         let command = up ? BasicCommand.radioSeekUp : .radioSeekDown
+        // Stock v147 BASIC 26/27 return from the dispatcher without a reply.
+        // Serialize the write with other commands, then let BASIC 24 verify it.
+        if !expectsReply {
+            let data = ProtocolEncoder.encodeMessage(commandGroup: .basic, command: command.rawValue,
+                                                     isReply: false, body: Data([0]))
+            try await replySequencer.withPermit {
+                try Task.checkCancellation()
+                try await self.bleConnection.send(data)
+            }
+            return
+        }
         let reply = try await sendCommandAndWaitForReply(commandGroup: .basic, command: command.rawValue, body: Data([0]))
         try requireSuccess(reply)
     }
@@ -967,16 +1004,39 @@ public class CommandConnection: BLEConnectionDelegate {
         try requireSuccess(reply)
     }
 
+    func readChannelPayload(_ slot: Int) async throws -> Data {
+        let raw = try await readPayload(.readRFCh, body: ProtocolEncoder.encodeReadChannel(slot))
+        guard try ProtocolDecoder.decodeChannel(raw).channelID == slot else { throw ProtocolError.invalidReply }
+        return raw
+    }
+
+    func writeChannelPayload(_ payload: Data, region: Int? = nil) async throws {
+        _ = try ProtocolDecoder.decodeChannel(payload)
+        let command: BasicCommand = region == nil ? .writeRFCh : .writeRegionCh
+        let body = region.map { Data([UInt8($0)]) + payload } ?? payload
+        let reply = try await sendCommandAndWaitForReply(commandGroup: .basic, command: command.rawValue, body: body)
+        try requireSuccess(reply)
+    }
+
     public func readSettingsPayload() async throws -> Data {
         try await readPayload(.readSettings, body: Data())
     }
 
-    public func readBeaconSettingsPayload() async throws -> Data {
-        try await readPayload(.readBSSSettings, body: Data([2]))
+    public func readBeaconSettingsPayload(firmwareVersion: Int = 0) async throws -> Data {
+        if firmwareVersion >= 147 {
+            do { return try await readPayload(.readBSSSettings, body: Data([3])) }
+            catch ProtocolError.commandFailed(.notSupported, _) {}
+            catch ProtocolError.commandFailed(.invalidParameter, _) {}
+        }
+        return try await readPayload(.readBSSSettings, body: Data([2]))
     }
 
     func readStartupText() async throws -> StartupText {
-        try StartupText(record: await readPayload(.getMSG, body: Data(), failure: "Could not read startup text"))
+        try StartupText(record: await readStartupTextRecord())
+    }
+
+    func readStartupTextRecord() async throws -> Data {
+        try await readPayload(.getMSG, body: Data(), failure: "Could not read startup text")
     }
 
     func writeStartupText(_ body: Data) async throws {
@@ -1029,9 +1089,7 @@ public class CommandConnection: BLEConnectionDelegate {
             command: BasicCommand.setIsDigitalSignal.rawValue,
             body: body
         )
-        guard case .reply(.success) = reply else {
-            throw ProtocolError.invalidReply
-        }
+        try requireSuccess(reply)
     }
     
     public func executePFAction(_ effect: Int) async throws {
@@ -1041,9 +1099,7 @@ public class CommandConnection: BLEConnectionDelegate {
             command: BasicCommand.doProgFunc.rawValue,
             body: body
         )
-        guard case .reply(.success) = reply else {
-            throw ProtocolError.invalidReply
-        }
+        try requireSuccess(reply)
     }
     
     public func getStatus() async throws -> Status {
@@ -1157,7 +1213,7 @@ public class CommandConnection: BLEConnectionDelegate {
     // MARK: - Volume Control
 
     /// Get the current volume level (0-100)
-    public func getVolume() async throws -> Int {
+    private func readVolumeSteps() async throws -> (level: UInt8, maximum: UInt8) {
         let body = Data()
         let reply = try await sendCommandAndWaitForReply(
             commandGroup: .basic,
@@ -1165,19 +1221,29 @@ public class CommandConnection: BLEConnectionDelegate {
             body: body
         )
 
-        guard case .reply(.volume(let volume)) = reply else {
+        guard case .reply(.volume(let level, let maximum)) = reply else {
             if case .reply(.error(let status, let message)) = reply {
                 throw ProtocolError.commandFailed(status, message)
             }
             throw ProtocolError.invalidReply
         }
 
-        return volume
+        return (level, maximum)
     }
 
-    /// Set the volume level (0-100)
-    public func setVolume(_ level: Int) async throws {
-        let body = ProtocolEncoder.encodeSetVolume(level)
+    public func getVolume() async throws -> Int {
+        let reading = try await readVolumeSteps()
+        guard reading.level <= reading.maximum else { throw ProtocolError.invalidReply }
+        return Int((Double(reading.level) * 100 / Double(reading.maximum)).rounded())
+    }
+
+    @discardableResult
+    public func setVolume(_ level: Int) async throws -> Int {
+        // Older FieldHT versions could store a level above the reported maximum.
+        // Allow an explicit write to repair it, but never guess a missing maximum.
+        let maximum = try await readVolumeSteps().maximum
+        try Task.checkCancellation()
+        let body = ProtocolEncoder.encodeSetVolume(level, maximum: maximum)
         let reply = try await sendCommandAndWaitForReply(
             commandGroup: .basic,
             command: BasicCommand.setVolume.rawValue,
@@ -1190,6 +1256,11 @@ public class CommandConnection: BLEConnectionDelegate {
             }
             throw ProtocolError.invalidReply
         }
+        let confirmed = try await readVolumeSteps()
+        guard confirmed.maximum == maximum, confirmed.level == body.first else {
+            throw ProtocolError.decodeError("The radio did not confirm the requested volume.")
+        }
+        return Int((Double(confirmed.level) * 100 / Double(maximum)).rounded())
     }
 
     public func enableEvent(_ eventType: EventType) async throws {
@@ -1220,25 +1291,10 @@ public class CommandConnection: BLEConnectionDelegate {
         }
     }
     
-    public func getBeaconSettings() async throws -> BeaconSettings {
-        var body = Data()
-        body.append(2) // unknown field
-        let reply = try await sendCommandAndWaitForReply(
-            commandGroup: .basic,
-            command: BasicCommand.readBSSSettings.rawValue,
-            body: body
-        )
-        
-        guard case .reply(.beaconSettings(let settings)) = reply else {
-            if case .reply(.error(let status, let message)) = reply {
-                throw ProtocolError.commandFailed(status, message)
-            }
-            throw ProtocolError.invalidReply
-        }
-        
-        return settings
+    public func getBeaconSettings(firmwareVersion: Int = 0) async throws -> BeaconSettings {
+        try ProtocolDecoder.decodeBeaconSettings(await readBeaconSettingsPayload(firmwareVersion: firmwareVersion))
     }
-    
+
     public func setBeaconSettings(_ settings: BeaconSettings) async throws {
         let body = ProtocolEncoder.encodeBeaconSettings(settings)
         let reply = try await sendCommandAndWaitForReply(

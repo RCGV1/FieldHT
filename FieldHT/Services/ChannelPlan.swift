@@ -3,6 +3,7 @@ import Foundation
 struct ChannelPlan {
     let channels: [Channel]
     let notes: [String]
+    var preservesSlots = false
 
     static func isRadioFrequency(_ mhz: Double) -> Bool {
         let hz = mhz * 1_000_000
@@ -39,6 +40,16 @@ struct ReviewedChannelWrite: Identifiable {
         }
     }
 
+    static func assignExact(_ channels: [Channel], to slots: [Channel], allowingReplacement: Bool) -> [Self] {
+        let byID = Dictionary(uniqueKeysWithValues: slots.map { ($0.channelID, $0) })
+        return channels.compactMap { channel in
+            guard let previous = byID[channel.channelID], channel != previous,
+                  !previous.fixedFreq, !previous.fixedBandwidth, !previous.fixedTxPower,
+                  allowingReplacement || isEmpty(previous) else { return nil }
+            return Self(previous: previous, channel: channel)
+        }
+    }
+
     private static func isEmpty(_ channel: Channel) -> Bool {
         channel.rxFreq == 0 && channel.txFreq == 0 && channel.name.isEmpty
     }
@@ -56,7 +67,7 @@ enum ChannelPlanError: LocalizedError {
         case .radioChanged: "The radio or active memory group changed. Open a new preview."
         case .slotChanged(let slot): "Channel \(slot + 1) changed on the radio. Open a new preview."
         case .writeFailed(let confirmed, let slot, let detail):
-            "The radio acknowledged \(confirmed) writes. Slot \(slot + 1) could not be confirmed. \(detail) Refresh the group before retrying."
+            "The radio verified \(confirmed) writes. Slot \(slot + 1) could not be confirmed. \(detail) Refresh the group before retrying."
         }
     }
 }

@@ -9,7 +9,11 @@ struct ChannelSelectionView: View {
 
     var body: some View {
         List {
-            ForEach(viewModel.channels, id: \.channelID) { channel in
+            if viewModel.selectableMemories.isEmpty {
+                ContentUnavailableView("No Programmed Channels", systemImage: "list.number",
+                                       description: Text("Program a channel in this group or choose another group."))
+            }
+            ForEach(viewModel.selectableMemories, id: \.channelID) { channel in
                 HStack {
                     Text(String(format: "%03d", channel.channelID + 1))
                         .font(.caption)

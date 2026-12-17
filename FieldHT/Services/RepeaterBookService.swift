@@ -192,6 +192,13 @@ enum RepeaterBookError: Error, Equatable, LocalizedError {
     case rateLimited
     case apiError(statusCode: Int)
 
+    var needsTokenReview: Bool {
+        switch self {
+        case .missingAPIToken, .apiError(401), .apiError(403): return true
+        default: return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .missingAPIToken:
@@ -204,6 +211,8 @@ enum RepeaterBookError: Error, Equatable, LocalizedError {
             return "RepeaterBook redirected the request. The lookup was stopped."
         case .rateLimited:
             return "RepeaterBook is limiting requests. Wait before trying again."
+        case .apiError(401), .apiError(403):
+            return "RepeaterBook denied access. Check that your token is active and issued for FieldHT."
         case .apiError(let statusCode):
             return "RepeaterBook declined the request (HTTP \(statusCode))."
         }

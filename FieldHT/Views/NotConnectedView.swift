@@ -52,7 +52,7 @@ struct NotConnectedView: View {
                             .buttonStyle(.borderedProminent)
                     }
                     if let openSatellitePlanner {
-                        Button("Plan Satellite Passes", systemImage: "satellite", action: openSatellitePlanner)
+                        Button("Plan Satellite Passes", systemImage: "globe.americas", action: openSatellitePlanner)
                             .buttonStyle(.bordered)
                     }
                 }
@@ -90,8 +90,11 @@ struct NotConnectedView: View {
                 Circle()
                     .fill(Color(.secondarySystemBackground))
                     .frame(width: 96, height: 96)
-                Image(systemName: "radio")
-                    .font(.system(size: 44, weight: .light))
+                Image("UVProOutline")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 50, height: 50)
+                    .accessibilityHidden(true)
                     .foregroundStyle(.secondary)
             }
 

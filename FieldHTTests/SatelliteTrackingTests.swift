@@ -1,4 +1,8 @@
 import Combine
+#if targetEnvironment(simulator)
+import ActivityKit
+import UIKit
+#endif
 import CoreLocation
 import Foundation
 import XCTest
@@ -6,6 +10,70 @@ import XCTest
 
 @MainActor
 final class SatelliteTrackingTests: XCTestCase {
+    #if targetEnvironment(simulator)
+    func testSatelliteScreenAndActivitySymbols() {
+        for name in ["globe.americas", "globe.americas.fill"] {
+            XCTAssertNotNil(UIImage(systemName: name), name)
+        }
+    }
+
+    func testReceiveOnlyActivityRoundTripAndInvalidSamples() throws {
+        let vm = SatelliteTrackingViewModel()
+        vm.selectedSatelliteId = 43017
+        vm.selectedAzimuth = 359.8
+        vm.selectedElevation = 42.1
+        vm.selectedRangeKm = 1000.5
+        vm.dopplerRxMHz = 145.9563
+        let now = Date(timeIntervalSince1970: 1700000000)
+        let sample = try XCTUnwrap(vm.makeLiveActivityState(now: now))
+        let state = SatelliteTrackingAttributes.ContentState(from: sample)
+        XCTAssertEqual(state.azDeg, 0)
+        XCTAssertEqual(state.rangeKm, 1001)
+        XCTAssertEqual(state.rxMHzX1000, 145956)
+        XCTAssertNil(state.txMHzX1000)
+        XCTAssertEqual(state.transmitLabel, "RX only")
+        let data = try JSONEncoder().encode(state)
+        XCTAssertEqual(try JSONDecoder().decode(SatelliteTrackingAttributes.ContentState.self, from: data), state)
+        vm.dopplerTxMHz = 435.0034
+        vm.selectedAzimuth = -1
+        let twoWay = try XCTUnwrap(vm.makeLiveActivityState(now: now))
+        XCTAssertEqual(twoWay.azDeg, 359)
+        XCTAssertEqual(SatelliteTrackingAttributes.ContentState(from: twoWay).transmitLabel, "TX 435.003")
+        for invalid in [Double.infinity, -.infinity, .nan, .greatestFiniteMagnitude] {
+            vm.selectedAzimuth = invalid
+            XCTAssertNil(vm.makeLiveActivityState(now: now))
+        }
+        vm.selectedAzimuth = 30
+        vm.dopplerRxMHz = .nan
+        XCTAssertNil(vm.makeLiveActivityState(now: now))
+    }
+
+    func testImmediateSatelliteRestartKeepsReplacementLiveActivity() async throws {
+        let manager = SatelliteLiveActivityManager.shared
+        try XCTSkipUnless(manager.isSupported, "Live Activities disabled on this simulator")
+        try XCTSkipIf(!Activity<SatelliteTrackingAttributes>.activities.isEmpty, "Another session is active")
+        let sample = SatelliteActivityState(name: "ISS", azDeg: 33, elDeg: 21, rangeKm: 800,
+            dopplerShiftHz: 3404, rxMHzX1000: 145803, txMHzX1000: 145987,
+            source: "Cache", countdown: "In range now, ends in 1m 05s", updatedAtUnix: Int(Date().timeIntervalSince1970))
+        XCTAssertTrue(manager.start(satId: 25544, initialState: sample))
+        let vm = SatelliteTrackingViewModel()
+        vm.stopTracking()
+        var next = sample
+        next.name = "SECOND"
+        XCTAssertTrue(manager.start(satId: 12345, initialState: next))
+        try await Task.sleep(for: .milliseconds(550))
+        let active = Activity<SatelliteTrackingAttributes>.activities.filter { $0.activityState == .active }
+        XCTAssertEqual(active.map { $0.attributes.satId }, [12345])
+        XCTAssertEqual(active.first?.content.state.name, "SECOND")
+        XCTAssertNotNil(active.first?.content.staleDate)
+        next.elDeg = 30
+        manager.update(state: next, minIntervalSeconds: 0)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(active.first?.content.state.elDeg, 30)
+        await manager.end()?.value
+    }
+    #endif
+
     func testSatelliteCatalogFindsAnAliasThatDoesNotMatchTheDisplayName() {
         let viewModel = SatelliteTrackingViewModel()
         XCTAssertTrue(viewModel.catalogFavorites.contains { $0.id == 25_544 && $0.name == "ISS" })

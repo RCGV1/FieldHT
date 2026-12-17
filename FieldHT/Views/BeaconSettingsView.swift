@@ -17,10 +17,10 @@ struct BeaconSettingsView: View {
     @State private var saveFeedback: String?
     @State private var saveFailed = false
     @State private var savedPath: String?
+    @State private var generalBaseline: Settings?
+    @State private var loadedSession: UUID?
     
     // Binding states
-    @State private var isDigitalModeEnabled = true
-    @State private var didChangeDigitalMode = false
     @State private var packetFormat: PacketFormat = .bss
     @State private var beaconTransmitChannel: Int?
     @State private var kissTNCEnabled = false
@@ -36,6 +36,7 @@ struct BeaconSettingsView: View {
     @State private var sendPwrVoltage: Bool = false
     @State private var allowPositionCheck: Bool = false
     @State private var micEEnabled: Bool = false
+    @State private var micEType: Int?
     
     @State private var locationShareInterval: Int = BeaconTimingPolicy.defaultInterval
     @State private var timeToLive: Int = 0
@@ -93,21 +94,15 @@ struct BeaconSettingsView: View {
                     Section { Text(saveFeedback).foregroundStyle(.secondary) }
                 }
                 Section("Digital Mode") {
-                    Toggle("Enable BSS / APRS", isOn: Binding(
-                        get: { isDigitalModeEnabled },
-                        set: {
-                            isDigitalModeEnabled = $0
-                            didChangeDigitalMode = true
-                        }
-                    ))
-
-                    Picker("Packet Format", selection: $packetFormat) {
+                    Picker("Packet Format", selection: Binding(get: { packetFormat }, set: { format in
+                        packetFormat = format
+                        if format != .aprs { smartBeaconEnabled = false }
+                    })) {
                         ForEach(PacketFormat.allCases, id: \.self) { format in
                             Text(format.rawValue).tag(format)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .disabled(!isDigitalModeEnabled)
 
                     Picker("Transmit Channel", selection: $beaconTransmitChannel) {
                         Text("Current Channel").tag(nil as Int?)
@@ -116,10 +111,8 @@ struct BeaconSettingsView: View {
                                 .tag(Optional(channel.channelID))
                         }
                     }
-                    .disabled(!isDigitalModeEnabled)
 
                     Toggle("KISS TNC", isOn: $kissTNCEnabled)
-                        .disabled(!isDigitalModeEnabled)
                 }
                 
                 if packetFormat == .aprs {
@@ -142,6 +135,12 @@ struct BeaconSettingsView: View {
 
                     if supportsMicE {
                         Toggle("Enable Mic-E", isOn: $micEEnabled)
+                        if let type = micEType {
+                            Picker("Mic-E Type", selection: $micEType) {
+                                ForEach(0...14, id: \.self) { Text(BeaconSettings.micETypeLabel($0, firmwareVersion: firmwareVersion)).tag(Optional($0)) }
+                                if type > 14 { Text("Current setting (\(type))").tag(Optional(type)) }
+                            }
+                        }
                     }
                 }
                 }
@@ -174,13 +173,19 @@ struct BeaconSettingsView: View {
                 }
                 
                 Section(header: Text("Location Beaconing"), footer: Text(locationBeaconingFooter)) {
-                    Toggle("Share Location", isOn: $shouldShareLocation)
+                    Toggle("Share Location", isOn: Binding(get: { shouldShareLocation }, set: setLocationSharing))
 
                     TextField("Beacon Message", text: $beaconMessage)
                     
-                    Picker(smartBeaconEnabled ? "Minimum Interval" : "Beacon Interval", selection: $locationShareInterval) {
+                    Picker(smartBeaconEnabled ? "Minimum Interval" : "Beacon Interval", selection: Binding(get: { locationShareInterval }, set: { interval in
+                        locationShareInterval = interval
+                        if interval == 0 { setLocationSharing(false) }
+                    })) {
                         ForEach(BeaconTimingPolicy.baseIntervals, id: \.self) { interval in
                             Text(BeaconTimingPolicy.label(for: interval)).tag(interval)
+                        }
+                        if !BeaconTimingPolicy.baseIntervals.contains(locationShareInterval) {
+                            Text(BeaconTimingPolicy.label(for: locationShareInterval)).tag(locationShareInterval)
                         }
                     }
                     .disabled(!shouldShareLocation && !smartBeaconEnabled)
@@ -189,19 +194,13 @@ struct BeaconSettingsView: View {
                     Toggle("Send Power / Voltage", isOn: $sendPwrVoltage)
                 }
 
-                if packetFormat == .aprs {
+                if packetFormat == .aprs, radioManager.radioController?.deviceInfo.supportsSmartBeacon == true {
                     Section(header: Text("Smart Beaconing"), footer: Text(smartBeaconFooter)) {
                         Toggle("Enable Smart Beacon", isOn: Binding(
                             get: { smartBeaconEnabled },
                             set: { enabled in
                                 smartBeaconEnabled = enabled
-                                if enabled {
-                                    shouldShareLocation = true
-                                    locationShareInterval = BeaconTimingPolicy.normalizedBaseInterval(
-                                        locationShareInterval,
-                                        isBeaconingEnabled: true
-                                    )
-                                }
+                                if enabled { setLocationSharing(true) }
                             }
                         ))
 
@@ -224,7 +223,7 @@ struct BeaconSettingsView: View {
                 Section {
                     Picker("PTT Release", selection: $pttReleaseMode) {
                         if settings?.pttReleaseMode == nil { Text("Custom").tag(nil as PTTReleaseMode?) }
-                        ForEach(PTTReleaseMode.allCases, id: \.self) { mode in
+                        ForEach(PTTReleaseMode.choices(firmwareVersion: firmwareVersion, current: pttReleaseMode), id: \.self) { mode in
                             Text(mode.rawValue).tag(Optional(mode))
                         }
                     }
@@ -256,7 +255,7 @@ struct BeaconSettingsView: View {
                 }
             }
         }
-        .navigationTitle("APRS / Packet Beaconing")
+        .navigationTitle("APRS & Beacon")
         .scrollDismissesKeyboard(.interactively)
         .fieldHTKeyboardDismissal()
         .disabled(isSaving)
@@ -284,13 +283,21 @@ struct BeaconSettingsView: View {
                 .disabled(isLoading || isSaving)
             }
         }
-        .onAppear {
+        .onChange(of: radioManager.isConnected ? radioManager.radioController?.sessionID : nil, initial: true) {
+            settings = nil
+            generalBaseline = nil
+            loadedSession = nil
+            savedPath = nil
+            supportsAPRSPath = false
+            saveFeedback = nil
+            isLoading = false
             loadSettings()
         }
     }
     
     private func loadSettings() {
-        guard radioManager.isConnected else { return }
+        guard radioManager.isConnected, let controller = radioManager.radioController else { return }
+        let session = controller.sessionID
         isLoading = true
         loadError = nil
 
@@ -299,11 +306,14 @@ struct BeaconSettingsView: View {
                 if radioManager.radioController?.state == nil {
                     try? await radioManager.radioController?.hydrate()
                 }
-                let currentSettings = try await radioManager.getBeaconSettings()
+                let currentSettings = try await controller.getBeaconSettings()
+                guard controller.sessionID == session, radioManager.radioController === controller else { return }
+                loadedSession = session
 
                 self.settings = currentSettings
                 self.packetFormat = currentSettings.packetFormat
                 if let radioSettings = radioManager.radioController?.state?.settings {
+                    self.generalBaseline = radioSettings
                     self.beaconTransmitChannel = radioSettings.autoShareLocCh
                     self.kissTNCEnabled = radioSettings.kissEnabled
                 }
@@ -316,10 +326,8 @@ struct BeaconSettingsView: View {
                 self.sendPwrVoltage = currentSettings.sendPwrVoltage
                 self.allowPositionCheck = currentSettings.allowPositionCheck
                 self.micEEnabled = currentSettings.micEEnabled
-                self.locationShareInterval = BeaconTimingPolicy.normalizedBaseInterval(
-                    currentSettings.locationShareInterval,
-                    isBeaconingEnabled: currentSettings.shouldShareLocation || currentSettings.smartBeaconEnabled
-                )
+                self.micEType = currentSettings.micEType
+                self.locationShareInterval = currentSettings.locationShareInterval
                 self.timeToLive = currentSettings.timeToLive
                 self.maxFwdTimes = currentSettings.maxFwdTimes
                 self.smartBeaconEnabled = currentSettings.smartBeaconEnabled
@@ -336,14 +344,18 @@ struct BeaconSettingsView: View {
                     return
                 }
                 do {
-                    self.aprsPath = try await radioManager.getAPRSPath()
-                    self.savedPath = self.aprsPath
+                    let path = try await controller.getAPRSPath()
+                    guard session == controller.sessionID, radioManager.radioController === controller else { return }
+                    self.aprsPath = path
+                    self.savedPath = path
                     self.supportsAPRSPath = true
                 } catch {
+                    guard session == controller.sessionID, radioManager.radioController === controller else { return }
                     self.supportsAPRSPath = false
                 }
                 self.isLoading = false
             } catch {
+                guard session == controller.sessionID, radioManager.radioController === controller else { return }
                 print("Error loading beacon settings: \(error)")
                 self.loadError = error.localizedDescription
                 self.isLoading = false
@@ -352,7 +364,10 @@ struct BeaconSettingsView: View {
     }
     
     private func saveSettings() {
-        guard !isSaving, var updatedSettings = settings, let radio = radioManager.radioController else { return }
+        guard !isSaving, var updatedSettings = settings, let radio = radioManager.radioController,
+              let session = loadedSession, session == radio.sessionID, let baseline = generalBaseline else { return }
+        let channel = beaconTransmitChannel
+        let kiss = kissTNCEnabled
         if packetFormat == .aprs {
             guard let ssid = Int(aprsSSID), (0...15).contains(ssid) else {
                 saveFeedback = "Enter an SSID from 0 to 15."
@@ -369,17 +384,14 @@ struct BeaconSettingsView: View {
         updatedSettings.packetFormat = packetFormat
         updatedSettings.beaconMessage = beaconMessage
         
-        let beaconingEnabled = shouldShareLocation || smartBeaconEnabled
-        updatedSettings.shouldShareLocation = beaconingEnabled
+        updatedSettings.shouldShareLocation = shouldShareLocation
         if let pttReleaseMode { updatedSettings.setPTTReleaseMode(pttReleaseMode) }
         updatedSettings.sendPwrVoltage = sendPwrVoltage
         updatedSettings.allowPositionCheck = allowPositionCheck
         updatedSettings.micEEnabled = micEEnabled
+        updatedSettings.micEType = micEType
         
-        updatedSettings.locationShareInterval = BeaconTimingPolicy.normalizedBaseInterval(
-            locationShareInterval,
-            isBeaconingEnabled: beaconingEnabled
-        )
+        updatedSettings.locationShareInterval = locationShareInterval
         updatedSettings.timeToLive = timeToLive
         updatedSettings.maxFwdTimes = maxFwdTimes
         updatedSettings.smartBeaconEnabled = smartBeaconEnabled
@@ -389,37 +401,48 @@ struct BeaconSettingsView: View {
         
         Task {
             defer { isSaving = false }
+            var savedBeacon = false
             do {
+                guard session == radio.sessionID, radioManager.radioController === radio else { throw BLEError.notConnected }
                 let confirmed = try await radio.setBeaconSettings(updatedSettings)
+                guard session == radio.sessionID, radioManager.radioController === radio else { throw BLEError.notConnected }
                 settings = confirmed
+                sendPwrVoltage = confirmed.sendPwrVoltage
+                allowPositionCheck = confirmed.allowPositionCheck
+                micEEnabled = confirmed.micEEnabled
+                timeToLive = confirmed.timeToLive
+                maxFwdTimes = confirmed.maxFwdTimes
+                savedBeacon = true
                 packetFormat = confirmed.packetFormat
+                shouldShareLocation = confirmed.shouldShareLocation
+                smartBeaconEnabled = confirmed.smartBeaconEnabled
+                locationShareInterval = confirmed.locationShareInterval
                 pttReleaseMode = confirmed.pttReleaseMode
+                micEType = confirmed.micEType
                 if let maximum = confirmed.smartBeaconMaximumInterval { smartBeaconMaximumInterval = maximum }
                 supportsSmartBeaconIntervals = supportsExtendedSmartBeaconing && confirmed.smartBeaconMaximumInterval != nil
                 aprsCallsign = confirmed.aprsCallsign
                 aprsSSID = String(confirmed.aprsSSID)
                 aprsSymbol = confirmed.aprsSymbol
                 beaconMessage = confirmed.beaconMessage
-                if var general = radio.state?.settings,
-                   general.autoShareLocCh != beaconTransmitChannel || general.kissEnabled != kissTNCEnabled {
-                    general = try await radio.refreshSettings()
-                    general.autoShareLocCh = beaconTransmitChannel
-                    general.kissEnabled = kissTNCEnabled
-                    try await radio.setSettings(general)
-                    let actual = try await radio.refreshSettings()
-                    var unconfirmed: [String] = []
-                    if actual.autoShareLocCh != beaconTransmitChannel { unconfirmed.append("Transmit Channel") }
-                    if actual.kissEnabled != kissTNCEnabled { unconfirmed.append("KISS TNC") }
-                    guard unconfirmed.isEmpty else { throw BeaconSaveError.unconfirmed(unconfirmed) }
+                if channel != baseline.autoShareLocCh || kiss != baseline.kissEnabled {
+                    try await radio.updateSettings {
+                        if channel != baseline.autoShareLocCh { $0.autoShareLocCh = channel }
+                        if kiss != baseline.kissEnabled { $0.kissEnabled = kiss }
+                    }
                 }
-                if didChangeDigitalMode {
-                    try await radio.setDigitalSignalEnabled(isDigitalModeEnabled)
-                    didChangeDigitalMode = false
+                guard session == radio.sessionID, radioManager.radioController === radio else { throw BLEError.notConnected }
+                if let actual = radio.state?.settings {
+                    generalBaseline = actual
+                    beaconTransmitChannel = actual.autoShareLocCh
+                    kissTNCEnabled = actual.kissEnabled
                 }
                 if supportsAPRSPath, aprsPath != savedPath {
                     let expected = ProtocolDecoder.decodeAPRSPath(ProtocolEncoder.encodeAPRSPath(aprsPath))
                     try await radio.setAPRSPath(expected)
+                    guard session == radio.sessionID, radioManager.radioController === radio else { throw BLEError.notConnected }
                     let actual = try await radio.getAPRSPath()
+                    guard session == radio.sessionID, radioManager.radioController === radio else { throw BLEError.notConnected }
                     guard actual.uppercased() == expected.uppercased() else {
                         throw BeaconSaveError.unconfirmed(["APRS Path"])
                     }
@@ -428,9 +451,22 @@ struct BeaconSettingsView: View {
                 }
                 saveFeedback = "Beacon readback verified."
             } catch {
-                saveFeedback = error.localizedDescription
+                guard session == radio.sessionID, radioManager.radioController === radio else { return }
+                saveFeedback = savedBeacon
+                    ? "Beacon settings were verified. An additional setting could not be saved. \(error.localizedDescription)"
+                    : error.localizedDescription
                 saveFailed = true
             }
+        }
+    }
+
+    private func setLocationSharing(_ enabled: Bool) {
+        shouldShareLocation = enabled
+        if enabled {
+            if locationShareInterval == 0 { locationShareInterval = BeaconTimingPolicy.defaultInterval }
+        } else {
+            smartBeaconEnabled = false
+            locationShareInterval = 0
         }
     }
 
@@ -438,7 +474,7 @@ struct BeaconSettingsView: View {
         if smartBeaconEnabled {
             return "Smart Beacon uses this value as its minimum interval. The radio stores it in 10-second steps."
         }
-        return "Choose a fixed interval. Turning location sharing on never writes a zero-second interval."
+        return "Choose a fixed interval. Selecting Off stops periodic location sharing."
     }
 
     private var smartBeaconFooter: String {

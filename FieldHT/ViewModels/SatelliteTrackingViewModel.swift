@@ -925,8 +925,7 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         guard let initial = makeLiveActivityState(now: now) else {
             return
         }
-        liveActivitySatId = satId
-        SatelliteLiveActivityManager.shared.start(satId: satId, initialState: initial)
+        liveActivitySatId = SatelliteLiveActivityManager.shared.start(satId: satId, initialState: initial) ? satId : nil
     }
 
     private func updateLiveActivityIfPossible(now: Date = Date()) {
@@ -937,8 +936,8 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
         // Tracking may have started before we had enough data to populate an activity state.
         if liveActivitySatId == nil || liveActivitySatId != satId {
-            liveActivitySatId = satId
-            SatelliteLiveActivityManager.shared.start(satId: satId, initialState: state)
+            liveActivitySatId = SatelliteLiveActivityManager.shared.start(satId: satId, initialState: state) ? satId : nil
+            return
         }
 
         SatelliteLiveActivityManager.shared.update(state: state, minIntervalSeconds: 2.0)
@@ -946,10 +945,10 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
 
     private func endLiveActivity() {
         liveActivitySatId = nil
-        Task { await SatelliteLiveActivityManager.shared.end() }
+        SatelliteLiveActivityManager.shared.end()
     }
 
-    private func makeLiveActivityState(now: Date) -> SatelliteActivityState? {
+    func makeLiveActivityState(now: Date) -> SatelliteActivityState? {
         guard let satId = selectedSatelliteId else { return nil }
         let name = selectedSatelliteName
             ?? favoriteNameCache[satId]
@@ -959,26 +958,29 @@ final class SatelliteTrackingViewModel: NSObject, ObservableObject {
         guard let az = selectedAzimuth,
               let el = selectedElevation,
               let rangeKm = selectedRangeKm,
-              let rx = dopplerRxMHz,
-              let tx = dopplerTxMHz else {
+              let rx = dopplerRxMHz, Self.isValidNominalFrequency(rx),
+              let bearing = Int(exactly: az.rounded()),
+              let elevation = Int(exactly: el.rounded()), (-90...90).contains(elevation),
+              let range = Int(exactly: rangeKm.rounded()), rangeKm >= 0,
+              let timestamp = Int(exactly: now.timeIntervalSince1970.rounded(.down)) else {
             return nil
         }
         let rxX1000 = Self.mhzToX1000(rx)
-        let txX1000 = Self.mhzToX1000(tx)
+        let txX1000 = dopplerTxMHz.flatMap { Self.isValidNominalFrequency($0) ? Self.mhzToX1000($0) : nil }
 
         let shiftHz = dopplerRxShiftHz ?? 0
 
         return SatelliteActivityState(
             name: name,
-            azDeg: Int(az.rounded()),
-            elDeg: Int(el.rounded()),
-            rangeKm: Int(rangeKm.rounded()),
+            azDeg: (bearing % 360 + 360) % 360,
+            elDeg: elevation,
+            rangeKm: range,
             dopplerShiftHz: shiftHz,
             rxMHzX1000: rxX1000,
             txMHzX1000: txX1000,
             source: trackingSourceShortText(),
             countdown: trackingCountdownText(now: now),
-            updatedAtUnix: Int(now.timeIntervalSince1970)
+            updatedAtUnix: timestamp
         )
     }
 

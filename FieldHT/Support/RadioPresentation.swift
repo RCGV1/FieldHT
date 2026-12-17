@@ -8,6 +8,15 @@ public struct RadioChoice: Identifiable, Equatable {
 }
 
 public enum RadioPresentation {
+    public static func kissTimingLabel(_ value: Int) -> String {
+        value == 0 ? "Default" : "\(value * 10) ms"
+    }
+
+    public static func kissTimingChoices(current: Int) -> [Int] {
+        let known = Array(0...200)
+        return known.contains(current) ? known : known + [current]
+    }
+
     public static let screenTimeoutOptions: [RadioChoice] = [
         RadioChoice(value: 31, label: "Never"),
         RadioChoice(value: 3, label: "3 seconds"),

@@ -11,7 +11,7 @@ struct SatelliteActivityState: Codable, Hashable {
 
     var dopplerShiftHz: Int
     var rxMHzX1000: Int
-    var txMHzX1000: Int
+    var txMHzX1000: Int?
 
     var source: String
     var countdown: String?

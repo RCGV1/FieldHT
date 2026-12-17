@@ -8,9 +8,12 @@ struct MacBeaconSettingsView: View {
     @State private var draft: BeaconSettings?
     @State private var ssid = ""
     @State private var interval = ""
+    @State private var baseline: BeaconSettings?
     @State private var busy = false
     @State private var feedback: String?
     @State private var failed = false
+
+    private var firmwareVersion: Int { session.deviceInfo?.firmwareVersion ?? 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -28,12 +31,45 @@ struct MacBeaconSettingsView: View {
                                 beacon.aprsSymbol.wrappedValue = $0.code
                             }
                             TextField("Icon Code", text: beacon.aprsSymbol)
+                            if firmwareVersion >= 135 {
+                                Toggle("Enable Mic-E", isOn: beacon.micEEnabled)
+                                if let type = beacon.wrappedValue.micEType {
+                                    Picker("Mic-E Type", selection: beacon.micEType) {
+                                        ForEach(0...14, id: \.self) { Text(BeaconSettings.micETypeLabel($0, firmwareVersion: firmwareVersion)).tag(Optional($0)) }
+                                        if type > 14 { Text("Current setting (\(type))").tag(Optional(type)) }
+                                    }
+                                }
+                            }
                         }
                     }
                     Section("Beacon") {
                         TextField("Message", text: beacon.beaconMessage)
                         TextField("Interval (seconds)", text: $interval)
-                        Toggle("Share Location", isOn: beacon.shouldShareLocation)
+                        Toggle("Share Location", isOn: Binding(get: { beacon.shouldShareLocation.wrappedValue }, set: { enabled in
+                            beacon.shouldShareLocation.wrappedValue = enabled
+                            if !enabled {
+                                beacon.smartBeaconEnabled.wrappedValue = false
+                                interval = "0"
+                            } else if interval == "0" {
+                                interval = "300"
+                            }
+                        }))
+                        if beacon.packetFormat.wrappedValue == .aprs, session.deviceInfo?.supportsSmartBeacon == true {
+                            Toggle("Smart Beacon", isOn: Binding(get: { beacon.smartBeaconEnabled.wrappedValue }, set: { enabled in
+                                beacon.smartBeaconEnabled.wrappedValue = enabled
+                                if enabled {
+                                    beacon.shouldShareLocation.wrappedValue = true
+                                    if interval == "0" { interval = "300" }
+                                }
+                            }))
+                            if firmwareVersion >= 146, let maximum = beacon.smartBeaconMaximumInterval.wrappedValue {
+                                Picker("Maximum Interval", selection: beacon.smartBeaconMaximumInterval) {
+                                    if maximum == 0 { Text("30 minutes (default)").tag(Optional(0)) }
+                                    ForEach(1...30, id: \.self) { Text("\($0) min").tag(Optional($0)) }
+                                    if maximum > 30 { Text("Current setting (\(maximum))").tag(Optional(maximum)) }
+                                }
+                            }
+                        }
                         Toggle("Include Battery Voltage", isOn: beacon.sendPwrVoltage)
                         Picker("PTT Release", selection: Binding(
                             get: { beacon.wrappedValue.pttReleaseMode },
@@ -43,7 +79,7 @@ struct MacBeaconSettingsView: View {
                             }
                         )) {
                             if beacon.wrappedValue.pttReleaseMode == nil { Text("Custom").tag(nil as PTTReleaseMode?) }
-                            ForEach(PTTReleaseMode.allCases, id: \.self) { mode in
+                            ForEach(PTTReleaseMode.choices(firmwareVersion: firmwareVersion, current: beacon.wrappedValue.pttReleaseMode), id: \.self) { mode in
                                 Text(mode.rawValue).tag(Optional(mode))
                             }
                         }
@@ -87,12 +123,19 @@ struct MacBeaconSettingsView: View {
     }
 
     private func save() async {
-        guard var draft, !busy else { return }
+        guard var draft, let baseline, !busy else { return }
         guard let seconds = Int(interval) else {
             showError(BeaconSaveError.invalid("Enter the beacon interval in whole seconds."))
             return
         }
+        if draft.locationShareInterval != seconds && seconds == 0 {
+            draft.shouldShareLocation = false
+            draft.smartBeaconEnabled = false
+        }
         draft.locationShareInterval = seconds
+        if draft.packetFormat != .aprs, draft.packetFormat != baseline.packetFormat {
+            draft.smartBeaconEnabled = false
+        }
         if draft.packetFormat == .aprs {
             guard let ssid = Int(ssid), (0...15).contains(ssid) else {
                 showError(BeaconSaveError.invalid("Enter an SSID from 0 to 15."))
@@ -103,7 +146,7 @@ struct MacBeaconSettingsView: View {
         busy = true
         defer { busy = false }
         do {
-            updateDraft(try await session.saveBeaconSettings(draft))
+            updateDraft(try await session.saveBeaconSettings(draft, from: baseline))
             failed = false
             feedback = "Beacon readback verified."
         } catch { showError(error) }
@@ -111,6 +154,7 @@ struct MacBeaconSettingsView: View {
 
     private func updateDraft(_ settings: BeaconSettings) {
         draft = settings
+        baseline = settings
         ssid = String(settings.aprsSSID)
         interval = String(settings.locationShareInterval)
     }

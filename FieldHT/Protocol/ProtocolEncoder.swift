@@ -31,7 +31,7 @@ public struct ProtocolEncoder {
     
     public static func encodeDoProgFunc(_ effect: Int) -> Data {
         var stream = BitStream()
-        stream.writeInt(effect, bitCount: 8)
+        stream.writeInt(effect, bitCount: 16)
         return stream.toData()
     }
     
@@ -62,7 +62,7 @@ public struct ProtocolEncoder {
         stream.writeBool(channel.fixedBandwidth)
         stream.writeBool(channel.fixedTxPower)
         stream.writeBool(channel.mute)
-        stream.writeInt(0, bitCount: 4) // pad
+        stream.writeInt(channel.reverseFrequency == true ? 0x02 : 0, bitCount: 4)
         
         var nameData = Data(channelNameForWire(channel.name).utf8)
         nameData.append(contentsOf: repeatElement(0, count: 10 - nameData.count))
@@ -71,6 +71,15 @@ public struct ProtocolEncoder {
         return stream.toData()
     }
     
+    public static func patchChannelPayload(_ raw: Data, from original: Channel, to updated: Channel) throws -> Data {
+        let before = encodeChannel(original)
+        let after = encodeChannel(updated)
+        guard raw.count >= before.count else { throw ProtocolError.invalidReply }
+        var result = Data(raw)
+        for index in before.indices { result[index] ^= before[index] ^ after[index] }
+        return result
+    }
+
     public static func channelNameForWire(_ value: String) -> String {
         var result = ""
         var remaining = 10
@@ -141,6 +150,29 @@ public struct ProtocolEncoder {
     
     // MARK: - Settings Encoding
     
+    /// Apply modeled changes while preserving reserved bits in the original payload.
+    public static func patchSettingsPayload(_ raw: Data, update: (inout Settings) -> Void) throws -> Data {
+        var settings = try ProtocolDecoder.decodeSettings(raw)
+        let before = encodeSettings(settings)
+        update(&settings)
+        let after = encodeSettings(settings)
+        guard before.count == after.count, before.count <= raw.count else { throw ProtocolError.invalidReply }
+        var result = raw
+        for index in before.indices { result[index] ^= before[index] ^ after[index] }
+        return result
+    }
+
+    public static func settingsWriteMatches(original: Data, written: Data, readback: Settings) throws -> Bool {
+        let originalSettings = try ProtocolDecoder.decodeSettings(original)
+        let writtenSettings = try ProtocolDecoder.decodeSettings(written)
+        var expected = readback
+        writtenSettings.applyEdits(from: originalSettings, to: &expected)
+        if writtenSettings.rawExtensionData != originalSettings.rawExtensionData {
+            expected.rawExtensionData = writtenSettings.rawExtensionData
+        }
+        return expected == readback
+    }
+
     public static func encodeSettings(_ settings: Settings) -> Data {
         var stream = BitStream()
         
@@ -343,13 +375,10 @@ public struct ProtocolEncoder {
 
     // MARK: - Volume Encoding
 
-    /// Encode volume level (radio expects 0-255, iOS uses 0-100)
-    public static func encodeSetVolume(_ level: Int) -> Data {
-        var stream = BitStream()
-        // Convert 0-100 iOS volume to 0-255 radio volume
-        let radioLevel = (max(0, min(100, level)) * 255) / 100
-        stream.writeInt(radioLevel, bitCount: 8)
-        return stream.toData()
+    /// BASIC 23 accepts a raw step, not a percentage. BASIC 22 reports the step limit.
+    public static func encodeSetVolume(_ percent: Int, maximum: UInt8) -> Data {
+        let step = (min(100, max(0, percent)) * Int(maximum) + 50) / 100
+        return Data([UInt8(step)])
     }
 
     // MARK: - Beacon Settings Encoding

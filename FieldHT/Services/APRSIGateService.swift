@@ -60,6 +60,7 @@ public final class APRSIGateService: ObservableObject {
     private var removeEventHandler: (() -> Void)?
     private var packetAssembler = TncPacketAssembler()
     private var receiveBuffer = Data()
+    private var loginVerified = false
     private var recentlyHandledPackets: [String: Date] = [:]
     private var radioRateLimiter = APRSRadioRateLimiter.safeDefault
     private var reconnectTask: Task<Void, Never>?
@@ -76,6 +77,8 @@ public final class APRSIGateService: ObservableObject {
     public func stop() {
         reconnectTask?.cancel()
         reconnectTask = nil
+        loginVerified = false
+        packetAssembler = TncPacketAssembler()
         connection?.cancel()
         connection = nil
         receiveBuffer.removeAll(keepingCapacity: false)
@@ -134,6 +137,7 @@ public final class APRSIGateService: ObservableObject {
 
         switch state {
         case .ready:
+            loginVerified = false
             status = "Signing in"
             sendLogin()
             receiveNextLine(on: connection)
@@ -143,6 +147,7 @@ public final class APRSIGateService: ObservableObject {
             scheduleReconnect()
         case .waiting(let error):
             lastError = error.localizedDescription
+            loginVerified = false
             status = "Waiting for network"
         case .cancelled:
             break
@@ -165,6 +170,7 @@ public final class APRSIGateService: ObservableObject {
                 if let data {
                     self.receiveBuffer.append(data)
                     self.processReceivedLines()
+                    guard self.connection === connection else { return }
                 }
                 if let error {
                     self.lastError = error.localizedDescription
@@ -180,6 +186,15 @@ public final class APRSIGateService: ObservableObject {
         }
     }
 
+    /// Only the server comment for this login can establish a verified session.
+    nonisolated static func loginResult(_ line: String, expectedCallsign: String) -> Bool? {
+        guard line.first == "#" else { return nil }
+        let fields = line.dropFirst().split { $0.isWhitespace || $0 == "," }
+        guard fields.first?.lowercased() == "logresp" else { return nil }
+        return fields.count >= 3 && fields[1].uppercased() == expectedCallsign.uppercased()
+            && fields[2].lowercased() == "verified"
+    }
+
     private func processReceivedLines() {
         while let lineEnd = receiveBuffer.firstIndex(of: 0x0A) {
             let lineData = receiveBuffer.prefix(upTo: lineEnd)
@@ -187,22 +202,24 @@ public final class APRSIGateService: ObservableObject {
             let line = String(decoding: lineData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if line.contains("logresp") && line.contains("verified") {
+            if let result = Self.loginResult(line, expectedCallsign: validGatewayCallsign ?? "") {
+                guard result else {
+                    stop()
+                    lastError = "APRS-IS rejected the callsign or passcode"
+                    status = "Authentication failed"
+                    return
+                }
+                loginVerified = true
                 status = "Connected"
                 continue
             }
-            if line.contains("logresp") && line.contains("unverified") {
-                lastError = "APRS-IS rejected the callsign or passcode"
-                status = "Authentication failed"
-                connection?.cancel()
-                continue
-            }
+            guard loginVerified else { continue }
             forwardInternetPacket(line)
         }
     }
 
     private func handleRadioFragment(_ fragment: TncDataFragment) {
-        guard let rawPacket = packetAssembler.append(fragment),
+        guard loginVerified, let rawPacket = packetAssembler.append(fragment),
               configuration.isEnabled,
               configuration.radioToInternet,
               let frame = APRSFrame(ax25Data: rawPacket),
@@ -239,8 +256,10 @@ public final class APRSIGateService: ObservableObject {
             return
         }
 
-        Task { [weak self, weak controller] in
-            guard let self, let controller else { return }
+        let session = controller.sessionID
+        Task { [weak self, weak controller, weak connection] in
+            guard let self, let controller, let connection, self.connection === connection,
+                  self.loginVerified, self.radioController === controller, controller.sessionID == session else { return }
             do {
                 try await controller.sendTncData(rawPacket)
             } catch {
@@ -257,14 +276,16 @@ public final class APRSIGateService: ObservableObject {
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let error else { return }
             Task { @MainActor [weak self] in
-                self?.lastError = error.localizedDescription
-                self?.status = "Connection failed"
-                self?.scheduleReconnect()
+                guard let self, self.connection === connection else { return }
+                self.lastError = error.localizedDescription
+                self.status = "Connection failed"
+                self.scheduleReconnect()
             }
         })
     }
 
     private func scheduleReconnect() {
+        loginVerified = false
         guard configuration.isEnabled, reconnectTask == nil else { return }
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))

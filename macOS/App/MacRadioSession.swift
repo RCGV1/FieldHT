@@ -405,19 +405,41 @@ final class MacRadioSession {
     }
 
     func updateSettings(_ update: @escaping (inout Settings) -> Void) async {
-        await perform {
-            let current = try await self.client.request(.readSettings)
-            let raw = try SettingsPatch.apply(to: current) { settings in
-                let storedNoiseReduction = settings.noiseSuppressionEnabled
-                update(&settings)
-                if self.deviceInfo?.supportsNoiseReduction == false {
-                    settings.noiseSuppressionEnabled = storedNoiseReduction
-                }
-            }
-            _ = try await self.client.request(.writeSettings, body: raw)
-            self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
-            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
+        await perform { try await self.patchSettings(update) }
+    }
+
+    var canEditCustomLocation: Bool {
+        RadioCustomLocation.isAvailable(firmware: deviceInfo?.firmwareVersion ?? 0, settings: settings)
+    }
+
+    func saveCustomLocation(_ location: RadioCustomLocation?) async throws {
+        guard canEditCustomLocation, connected, !performingCommand, !audio.transmitting, !audio.preparing else {
+            throw MacRadioError.unsupported("Finish the current radio operation before saving the location.")
         }
+        performingCommand = true
+        let token = epoch
+        defer { if token == epoch { performingCommand = false } }
+        try await patchSettings { RadioCustomLocation.apply(location, to: &$0) }
+    }
+
+    private func patchSettings(_ update: @escaping (inout Settings) -> Void) async throws {
+        let current = try await self.client.request(.readSettings)
+        let apply: (inout Settings) -> Void = { settings in
+            let storedNoiseReduction = settings.noiseSuppressionEnabled
+            update(&settings)
+            if self.deviceInfo?.supportsNoiseReduction == false {
+                settings.noiseSuppressionEnabled = storedNoiseReduction
+            }
+        }
+        let raw = try SettingsPatch.apply(to: current, update: apply)
+        if raw != current { _ = try await self.client.request(.writeSettings, body: raw) }
+        let readback = try await self.client.request(.readSettings)
+        let confirmed = try ProtocolDecoder.decodeSettings(readback)
+        self.settings = confirmed
+        guard try ProtocolEncoder.settingsWriteMatches(original: current, written: raw, readback: confirmed) else {
+            throw MacRadioError.transport("The radio did not confirm the settings change.")
+        }
+        try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
     }
 
     func setRegion(_ region: Int) async {
@@ -436,8 +458,13 @@ final class MacRadioSession {
         if changed { refreshChannels() }
     }
 
+    var canTryVFO: Bool {
+        guard let info = deviceInfo else { return false }
+        return info.supportsVFO || (info.vendorID == 6 && info.productID == 260 && info.firmwareVersion == 147)
+    }
+
     func toggleVFO(_ side: MacChannelSide) async {
-        guard deviceInfo?.supportsVFO == true else { return }
+        guard canTryVFO else { return }
         await perform {
             let current = try await self.client.request(.readSettings)
             let settings = try ProtocolDecoder.decodeSettings(current)
@@ -453,6 +480,9 @@ final class MacRadioSession {
                 self.memorySelection.remember(selected, region: self.activeRegion, side: side)
                 let data = try await self.client.request(.readRFCh, body: ProtocolEncoder.encodeReadChannel(side.vfoID))
                 let vfo = try ProtocolDecoder.decodeChannel(data)
+                guard vfo.channelID == side.vfoID, vfo.rxFreq > 0 else {
+                    throw MacRadioError.unsupported("This radio did not report a usable VFO frequency.")
+                }
                 self.storeChannel(vfo)
                 target = side.vfoID
             }
@@ -461,7 +491,11 @@ final class MacRadioSession {
                 $0.scan = false
             }
             _ = try await self.client.request(.writeSettings, body: raw)
-            self.settings = try ProtocolDecoder.decodeSettings(raw)
+            let confirmed = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
+            self.settings = confirmed
+            guard (side == .a ? confirmed.channelA : confirmed.channelB) == target else {
+                throw MacRadioError.transport("The radio did not confirm the selected channel.")
+            }
             try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
         }
     }
@@ -487,9 +521,17 @@ final class MacRadioSession {
                 $0.doubleChannel = scanning ? 0 : self.doubleBeforeScan ?? settings.doubleChannel
             }
             _ = try await self.client.request(.writeSettings, body: raw)
-            self.settings = try ProtocolDecoder.decodeSettings(raw)
-            try self.updateStatus(ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus)))
-            if !scanning { self.doubleBeforeScan = nil }
+            self.settings = try ProtocolDecoder.decodeSettings(await self.client.request(.readSettings))
+            for attempt in 0..<8 {
+                let status = try ProtocolDecoder.decodeStatus(await self.client.request(.getHTStatus))
+                self.updateStatus(status)
+                if status.isScan == scanning {
+                    if !scanning { self.doubleBeforeScan = nil }
+                    return
+                }
+                if attempt < 7 { try await Task.sleep(for: .milliseconds(150)) }
+            }
+            throw MacRadioError.transport("The radio did not confirm the scan state.")
         }
     }
 
@@ -532,7 +574,7 @@ final class MacRadioSession {
     struct BulkPlan {
         let address: String
         let region: Int
-        let rows: [MacChannelRow]
+        let originals: [Data]
         let channels: [Channel]
     }
 
@@ -546,16 +588,18 @@ final class MacRadioSession {
         let groupID = channelGroupID
         performingCommand = true
         defer { if epoch == session { performingCommand = false } }
+        var originals = [Data]()
         var drafts = [Channel]()
         for row in rows {
             try requireBulkGroup(region, session: session, groupID: groupID)
-            let (_, original) = try await readMemory(row.id)
+            let (raw, original) = try await readMemory(row.id)
             try requireBulkGroup(region, session: session, groupID: groupID)
             let channel = try row.applying(to: original)
             try validateBulkChannel(channel)
+            originals.append(raw)
             drafts.append(channel)
         }
-        return BulkPlan(address: address, region: region, rows: rows, channels: drafts)
+        return BulkPlan(address: address, region: region, originals: originals, channels: drafts)
     }
 
     func programBulkChannels(_ plan: BulkPlan, startingAt start: Int,
@@ -570,17 +614,26 @@ final class MacRadioSession {
         performingCommand = true
         defer { if epoch == session { performingCommand = false } }
         let groupID = channelGroupID
-        for row in plan.rows.dropFirst(start) {
+        for (index, expected) in plan.channels.enumerated().dropFirst(start) {
             if shouldStop() { return }
             do {
                 try requireBulkGroup(plan.region, session: session, groupID: groupID)
-                let (raw, original) = try await readMemory(row.id)
-                let expected = try row.applying(to: original)
-                try validateBulkChannel(expected)
+                let (raw, original) = try await readMemory(expected.channelID)
                 try requireBulkGroup(plan.region, session: session, groupID: groupID)
+                try validateBulkChannel(expected)
+                // A resumed slot may already contain the intended write if readback was interrupted.
+                // Never apply a preview over a different channel or silently inherit new TX settings.
+                if ProtocolEncoder.encodeChannel(original) == ProtocolEncoder.encodeChannel(expected) {
+                    storeChannel(original)
+                    verified()
+                    continue
+                }
+                guard raw == plan.originals[index] else {
+                    throw MacRadioError.unsupported("Channel changed on the radio. Preview the rows again before programming.")
+                }
                 let payload = try MacChannelImport.patch(raw, from: original, to: expected)
-                if payload != raw { _ = try await client.request(.writeRFCh, body: payload) }
-                let (_, actual) = try await readMemory(row.id)
+                _ = try await client.request(.writeRFCh, body: payload)
+                let (_, actual) = try await readMemory(expected.channelID)
                 try requireBulkGroup(plan.region, session: session, groupID: groupID)
                 storeChannel(actual)
                 guard ProtocolEncoder.encodeChannel(actual) == ProtocolEncoder.encodeChannel(expected) else {
@@ -588,7 +641,7 @@ final class MacRadioSession {
                 }
                 verified()
             } catch {
-                throw MacRadioError.unsupported("Slot \(row.id + 1). \(error.localizedDescription)")
+                throw MacRadioError.unsupported("Slot \(expected.channelID + 1). \(error.localizedDescription)")
             }
         }
     }
@@ -641,19 +694,19 @@ final class MacRadioSession {
     func readBeaconSettings() async throws -> BeaconSettings {
         let session = epoch
         guard connected else { throw MacRadioError.notConnected }
-        let settings = try await client.readBeaconSettings()
+        let settings = try await client.readBeaconSettings(firmwareVersion: deviceInfo?.firmwareVersion ?? 0)
         guard connected, epoch == session else { throw MacRadioError.notConnected }
         return settings
     }
 
-    func saveBeaconSettings(_ draft: BeaconSettings) async throws -> BeaconSettings {
+    func saveBeaconSettings(_ draft: BeaconSettings, from baseline: BeaconSettings) async throws -> BeaconSettings {
         guard connected, !performingCommand, !audio.transmitting, !audio.preparing else {
             throw MacRadioError.unsupported("Finish the current radio operation before saving beacon settings.")
         }
         let session = epoch
         performingCommand = true
         defer { if epoch == session { performingCommand = false } }
-        let confirmed = try await client.writeBeaconSettings(draft)
+        let confirmed = try await client.writeBeaconSettings(draft, from: baseline, firmwareVersion: deviceInfo?.firmwareVersion ?? 0)
         guard connected, epoch == session else { throw MacRadioError.notConnected }
         return confirmed
     }

@@ -5,7 +5,7 @@ import Foundation
 #if os(iOS) && !targetEnvironment(macCatalyst)
 import ActivityKit
 
-struct SatelliteTrackingAttributes: ActivityAttributes {
+nonisolated struct SatelliteTrackingAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
         var name: String
 
@@ -15,11 +15,16 @@ struct SatelliteTrackingAttributes: ActivityAttributes {
 
         var dopplerShiftHz: Int
         var rxMHzX1000: Int
-        var txMHzX1000: Int
+        var txMHzX1000: Int?
 
         var source: String
         var countdown: String?
         var updatedAtUnix: Int
+
+        var transmitLabel: String {
+            guard let txMHzX1000 else { return "RX only" }
+            return String(format: "TX %.3f", Double(txMHzX1000) / 1000)
+        }
 
         init(from state: SatelliteActivityState) {
             self.name = state.name

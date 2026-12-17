@@ -8,11 +8,11 @@ enum ChirpChannelImporter {
         let text = text.trimmingPrefix("\u{FEFF}")
         let firstLine = text.prefix(while: { !$0.isNewline })
         let required = ["location", "name", "frequency", "duplex", "offset", "tone", "mode"]
-        let firstRow = try records(String(firstLine)).first ?? []
+        let firstRow = try SlotChannelCSV.records(String(firstLine)).first ?? []
         let headers = firstRow.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         guard required.allSatisfy(headers.contains) else { return nil }
 
-        let rows = try records(String(text))
+        let rows = try SlotChannelCSV.records(String(text))
         var plan = [Channel]()
         var issues = [String]()
         for (index, row) in rows.dropFirst().enumerated() {
@@ -64,6 +64,16 @@ enum ChirpChannelImporter {
             return .frequency(hz)
         }
 
+        func dcs(_ field: String, direction: Int) throws -> SubAudio {
+            let polarity = value("dtcspolarity").uppercased()
+            let flags = polarity.isEmpty ? Array("NN") : Array(polarity)
+            guard flags.count == 2, flags.allSatisfy({ $0 == "N" || $0 == "R" }),
+                  let code = Int(value(field)), let inverse = DCS.inverseCodes[code] else {
+                throw ChannelPlanError.invalid("Invalid or unsupported DCS code or polarity.")
+            }
+            return .dcs(DCS(n: flags[direction] == "R" ? inverse : code))
+        }
+
         var rxTone: SubAudio?
         var txTone: SubAudio?
         switch value("tone").uppercased() {
@@ -73,13 +83,18 @@ enum ChirpChannelImporter {
             let tone = try ctcss("ctonefreq")
             rxTone = tone
             txTone = tone
+        case "DTCS":
+            txTone = try dcs("dtcscode", direction: 0)
+            rxTone = try dcs("dtcscode", direction: 1)
         case "CROSS":
             let directions = value("crossmode").uppercased().components(separatedBy: "->")
-            guard directions.count == 2, directions.allSatisfy({ $0.isEmpty || $0 == "TONE" }) else {
+            guard directions.count == 2, directions.allSatisfy({ ["", "TONE", "DTCS"].contains($0) }) else {
                 throw ChannelPlanError.invalid("This split tone uses an unsupported tone type.")
             }
             if directions[0] == "TONE" { txTone = try ctcss("rtonefreq") }
             if directions[1] == "TONE" { rxTone = try ctcss("ctonefreq") }
+            if directions[0] == "DTCS" { txTone = try dcs("dtcscode", direction: 0) }
+            if directions[1] == "DTCS" { rxTone = try dcs("rxdtcscode", direction: 1) }
         default: throw ChannelPlanError.invalid("This channel uses an unsupported tone type.")
         }
 
@@ -98,52 +113,5 @@ enum ChirpChannelImporter {
         result.bandwidth = analogMode.bandwidth
         result.scan = value("skip").isEmpty
         return result
-    }
-
-    /// Parses quoted cells, escaped quotes, and line breaks within cells.
-    private static func records(_ text: String) throws -> [[String]] {
-        var rows = [[String]]()
-        var row = [String]()
-        var field = ""
-        var quoted = false
-        var afterQuote = false
-        var iterator = text.makeIterator()
-        var current = iterator.next()
-
-        while let character = current {
-            current = iterator.next()
-            if quoted {
-                if character == "\"" {
-                    if current == "\"" {
-                        field.append("\"")
-                        current = iterator.next()
-                    } else {
-                        quoted = false
-                        afterQuote = true
-                    }
-                } else {
-                    field.append(character)
-                }
-            } else if character == "," || character.isNewline {
-                row.append(field)
-                field = ""
-                afterQuote = false
-                if character.isNewline {
-                    if row.contains(where: { !$0.isEmpty }) { rows.append(row) }
-                    row = []
-                }
-            } else if character == "\"", field.isEmpty, !afterQuote {
-                quoted = true
-            } else if !afterQuote, character != "\"" {
-                field.append(character)
-            } else {
-                throw ChannelPlanError.invalid("The CSV contains an invalid quoted cell.")
-            }
-        }
-
-        guard !quoted else { throw ChannelPlanError.invalid("The CSV contains an unfinished quoted cell.") }
-        row.append(field)
-        if row.contains(where: { !$0.isEmpty }) { rows.append(row) }
-        return rows
     }
 }

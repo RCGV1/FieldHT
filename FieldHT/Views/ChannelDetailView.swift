@@ -15,6 +15,10 @@ struct ChannelDetailView: View {
     @State private var frequencyRanges: DeviceFrequencyRanges?
     @State private var isLoadingRanges = false
     @State private var rangeError: String?
+    @State private var editError: String?
+    @State private var editorController: RadioController?
+    @State private var originalChannel: Channel
+    @State private var originalRegion: Int
     
     @State private var name: String
     @State private var rxFreq: String
@@ -35,6 +39,9 @@ struct ChannelDetailView: View {
     @State private var lookupTask: Task<Void, Never>?
     @State private var repeaterMatches: RepeaterMatches?
     @State private var selectedRepeater: RepeaterResult?
+    @State private var hasToken = false
+    @State private var needsTokenReview = false
+    @State private var showTokenSetup = false
     @State private var lookupError: String?
     @FocusState private var rxFieldFocused: Bool
     @FocusState private var txFieldFocused: Bool
@@ -53,6 +60,8 @@ struct ChannelDetailView: View {
     init(channel: Channel, viewModel: ChannelViewModel) {
         self.channel = channel
         self.viewModel = viewModel
+        _originalChannel = State(initialValue: channel)
+        _originalRegion = State(initialValue: viewModel.activeRegionIndex)
         
         _name = State(initialValue: channel.name)
         _rxFreq = State(initialValue: String(format: "%.5f", channel.rxFreq))
@@ -74,6 +83,7 @@ struct ChannelDetailView: View {
             configurationSection
             tonesSection
             flagsSection
+            if let editError { Section { Label(editError, systemImage: "exclamationmark.circle") } }
             if isLoadingRanges { Section { ProgressView("Checking radio frequency support...") } }
             if let rangeError {
                 Section {
@@ -98,13 +108,15 @@ struct ChannelDetailView: View {
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") {
-                    saveChannel()
-                    dismiss()
-                }
+                Button("Save") { saveChannel() }
                 .fontWeight(.semibold)
-                .disabled(!hasChanges || isLoadingRanges || rangeError != nil || !frequencyIssues.isEmpty)
+                .disabled(!hasChanges || viewModel.isSaving || isLoadingRanges || rangeError != nil || !frequencyIssues.isEmpty)
             }
+        }
+        .disabled(viewModel.isSaving)
+        .onAppear {
+            hasToken = RepeaterBookService.shared.canLookup
+            if editorController == nil { editorController = radioManager.radioController }
         }
         .scrollDismissesKeyboard(.interactively)
         .fieldHTKeyboardDismissal()
@@ -119,7 +131,10 @@ struct ChannelDetailView: View {
         }
         .onChange(of: name) { _, _ in
             hasChanges = true
+            lookupTask?.cancel()
+            lookupTask = nil
             lookupError = nil
+            needsTokenReview = false
         }
         .onChange(of: rxFreq) { _, _ in hasChanges = true }
         .onChange(of: txFreq) { _, _ in hasChanges = true }
@@ -136,6 +151,19 @@ struct ChannelDetailView: View {
         .onDisappear {
             lookupTask?.cancel()
             lookupTask = nil
+        }
+        .sheet(isPresented: $showTokenSetup, onDismiss: {
+            lookupError = nil
+            needsTokenReview = false
+        }) {
+            NavigationStack {
+                RepeaterBookSettingsView(hasToken: $hasToken)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showTokenSetup = false }
+                        }
+                    }
+            }
         }
         .sheet(item: $repeaterMatches) { matches in
             RepeaterMatchPicker(callsign: matches.callsign, results: matches.results) { result in
@@ -166,7 +194,7 @@ struct ChannelDetailView: View {
             
             if lookupTask != nil {
                 ProgressView("Looking up repeater…")
-            } else if let callsign = lookupCallsign, RepeaterBookService.shared.canLookup {
+            } else if let callsign = lookupCallsign, hasToken {
                 Button("Look Up \(callsign) on RepeaterBook", systemImage: "magnifyingglass") {
                     lookupRepeaters(callsign)
                 }
@@ -175,6 +203,12 @@ struct ChannelDetailView: View {
                 Label(lookupError, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            if lookupCallsign != nil && (!hasToken || needsTokenReview) {
+                Button(hasToken ? "Manage RepeaterBook Token" : "Set Up RepeaterBook", systemImage: "key") {
+                    nameFieldFocused = false
+                    showTokenSetup = true
+                }
             }
             if let selectedRepeater {
                 Link("Data courtesy of RepeaterBook.com.", destination: selectedRepeater.attributionURL)
@@ -230,7 +264,7 @@ struct ChannelDetailView: View {
             }
             
             Picker("TX Power", selection: $txPower) {
-                ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
+                ForEach(ChannelTransmitPower.choices(supportsMedium: radioManager.radioController?.deviceInfo.supportsMediumPower != false, current: originalChannel.transmitPower), id: \.self) { power in
                     Text(power.rawValue).tag(power)
                 }
             }
@@ -248,19 +282,12 @@ struct ChannelDetailView: View {
         Section("Flags") {
             Toggle("Scan", isOn: $scan)
             Toggle("Talk Around", isOn: $talkAround)
+            if radioManager.radioController?.deviceInfo.firmwareVersion == 147, originalChannel.reverseFrequency == true {
+                LabeledContent("Reverse Frequency", value: "On")
+            }
             Toggle("TX Disable", isOn: $txDisable)
             Toggle("Mute", isOn: $mute)
         }
-    }
-    
-    private var ctcssFrequencies: [Double] {
-        [
-            67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8, 97.4, 100.0,
-            103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3, 131.8, 136.5, 141.3, 146.2,
-            151.4, 156.7, 159.8, 162.2, 165.5, 167.9, 171.3, 173.8, 177.3, 179.9, 183.5,
-            186.2, 189.9, 192.8, 196.6, 199.5, 203.5, 206.5, 210.7, 218.1, 225.7, 229.1,
-            233.6, 241.8, 250.3, 254.1
-        ]
     }
     
     @ViewBuilder
@@ -269,18 +296,27 @@ struct ChannelDetailView: View {
             Text("None").tag(SubAudio?.none)
             if let original {
                 switch original {
-                case .dcs(let code):
-                    Text("DCS \(code.n)").tag(Optional(original))
-                case .frequency(let freq) where !ctcssFrequencies.contains(freq):
+                case .dcs(let code) where DCS.inverseCodes[code.n] == nil:
+                    Text(code.label).tag(Optional(original))
+                case .frequency(let freq) where !ChannelTone.ctcssFrequencies.contains(freq):
                     Text(String(format: "%.2f Hz", freq)).tag(Optional(original))
                 default:
                     EmptyView()
                 }
             }
-            ForEach(ctcssFrequencies, id: \.self) { freq in
-                Text(String(format: "%.1f Hz", freq)).tag(SubAudio?.some(.frequency(freq)))
+            Section("CTCSS") {
+                ForEach(ChannelTone.ctcssFrequencies, id: \.self) { freq in
+                    Text(String(format: "%.1f Hz", freq)).tag(SubAudio?.some(.frequency(freq)))
+                }
+            }
+            Section("DCS") {
+                ForEach(DCS.selectableCodes, id: \.self) { raw in
+                    let code = DCS(n: raw)
+                    Text(code.label).tag(SubAudio?.some(.dcs(code)))
+                }
             }
         }
+        .pickerStyle(.navigationLink)
     }
     
     private var isRXManuallyEdited: Bool {
@@ -295,7 +331,7 @@ struct ChannelDetailView: View {
     
     private var editedChannel: Channel? {
         guard let rx = Double(rxFreq), let tx = Double(txFreq) else { return nil }
-        var edited = channel
+        var edited = originalChannel
         edited.name = name
         edited.rxFreq = rx
         edited.txFreq = tx
@@ -327,9 +363,17 @@ struct ChannelDetailView: View {
     }
 
     private func saveChannel() {
-        guard let editedChannel, frequencyIssues.isEmpty, rangeError == nil else { return }
-        viewModel.updateChannel(editedChannel)
-        hasChanges = false
+        guard let editedChannel, frequencyIssues.isEmpty, rangeError == nil, let editorController else { return }
+        editError = nil
+        Task {
+            do {
+                try await viewModel.saveChannelEdit(editedChannel, replacing: originalChannel, inRegion: originalRegion, on: editorController)
+                hasChanges = false
+                dismiss()
+            } catch {
+                editError = error.localizedDescription
+            }
+        }
     }
     
     private nonisolated static func frequencyText(_ value: Double) -> String {
@@ -339,6 +383,7 @@ struct ChannelDetailView: View {
     private func lookupRepeaters(_ callsign: String) {
         nameFieldFocused = false
         lookupError = nil
+        needsTokenReview = false
         lookupTask = Task {
             defer { if !Task.isCancelled { lookupTask = nil } }
             do {
@@ -354,6 +399,7 @@ struct ChannelDetailView: View {
                 repeaterMatches = RepeaterMatches(callsign: callsign, results: compatible)
             } catch {
                 guard !Task.isCancelled, lookupCallsign == callsign else { return }
+                needsTokenReview = (error as? RepeaterBookError)?.needsTokenReview == true
                 lookupError = error.localizedDescription
             }
         }

@@ -76,7 +76,7 @@ struct SatelliteSearchView: View {
         }
         if upcoming.isEmpty && favorites.isEmpty {
             ContentUnavailableView(
-                "Find a Satellite", systemImage: "satellite.dish",
+                "Find a Satellite", systemImage: "globe.americas",
                 description: Text("Search by name, callsign, or NORAD ID to preview its frequencies and passes.")
             )
             .listRowBackground(Color.clear)

@@ -1,4 +1,5 @@
 import SwiftUI
+import FieldHTAPRSUI
 import AppKit
 import UniformTypeIdentifiers
 import FieldHTProtocol
@@ -8,16 +9,16 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
     case radio = "Radio", channels = "Channels", connection = "Connect", settings = "Settings"
     case audio = "Audio", digital = "Digital", firmware = "Firmware", activity = "Activity"
     var id: String { rawValue }
-    var symbol: String {
+    var icon: Image {
         switch self {
-        case .radio: return "radio"
-        case .channels: return "list.number"
-        case .audio: return "waveform"
-        case .digital: return "paperplane.fill"
-        case .firmware: return "cpu"
-        case .connection: return "antenna.radiowaves.left.and.right"
-        case .settings: return "gearshape.fill"
-        case .activity: return "list.bullet.rectangle"
+        case .radio: return RadioArtwork.handheld.resizable()
+        case .channels: return Image(systemName: "list.number")
+        case .audio: return Image(systemName: "waveform")
+        case .digital: return Image(systemName: "paperplane.fill")
+        case .firmware: return Image(systemName: "cpu")
+        case .connection: return Image(systemName: "antenna.radiowaves.left.and.right")
+        case .settings: return Image(systemName: "gearshape.fill")
+        case .activity: return Image(systemName: "list.bullet.rectangle")
         }
     }
 }
@@ -31,12 +32,12 @@ struct MacWorkspaceView: View {
             List(selection: $page) {
                 Section("FieldHT") {
                     ForEach([WorkspacePage.radio, .channels, .connection, .settings]) { item in
-                        Label(item.rawValue, systemImage: item.symbol).tag(item)
+                        Label { Text(item.rawValue) } icon: { item.icon.frame(width: 18, height: 18) }.tag(item)
                     }
                 }
                 Section("Mac Tools") {
                     ForEach([WorkspacePage.audio, .digital, .firmware, .activity]) { item in
-                        Label(item.rawValue, systemImage: item.symbol).tag(item)
+                        Label { Text(item.rawValue) } icon: { item.icon.frame(width: 18, height: 18) }.tag(item)
                     }
                 }
             }
@@ -219,7 +220,7 @@ private struct MacConnectionView: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Label(radio.name, systemImage: "radio")
+                Label { Text(radio.name) } icon: { RadioArtwork.handheld.resizable().frame(width: 18, height: 18) }
                 if radio.hasAudioService {
                     Text("Radio audio available")
                         .font(.caption)
@@ -275,7 +276,13 @@ struct MacChannelTableView: View {
             }
             .sheet(isPresented: $showBulk) { MacBulkChannelsView(session: session) }
         } else {
-            ContentUnavailableView("Connect a radio", systemImage: "radio", description: Text("Choose a paired radio in Connection to load its channels."))
+            ContentUnavailableView {
+                Label { Text("Connect a radio") } icon: {
+                    RadioArtwork.handheld.resizable().frame(width: 48, height: 48)
+                }
+            } description: {
+                Text("Choose a paired radio in Connection to load its channels.")
+            }
         }
     }
 }

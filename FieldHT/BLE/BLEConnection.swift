@@ -245,8 +245,10 @@ public class BLEConnection: NSObject {
             print("BLE: Attempted to send data before the transport was ready")
             throw BLEError.notConnected
         }
+        #if DEBUG
         let hex = data.map { String(format: "%02hhx", $0) }.joined()
         print("[BLE-SEND] Writing \(data.count) bytes: \(hex)")
+        #endif
 
         if BLECaptureStore.isEnabled {
             Task {

@@ -6,7 +6,7 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
     private static let accent = Color.orange
 
     private static func formatDopplerShift(_ shiftHz: Int) -> String {
-        let absHz = abs(shiftHz)
+        let absHz = shiftHz.magnitude
         let sign = (shiftHz >= 0) ? "+" : "-"
         if absHz >= 1000 {
             let khz = Double(absHz) / 1000.0
@@ -51,12 +51,12 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
         ActivityConfiguration(for: SatelliteTrackingAttributes.self) { context in
             // Lock screen / banner
             let dir = Self.ordinalDirection(fromAzimuthDegrees: context.state.azDeg)
-            let timeLine = Self.formatDurationShort(from: context.state.countdown)
+            let timeLine = context.isStale ? "Tracking data stale" : Self.formatDurationShort(from: context.state.countdown)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     HStack(spacing: 6) {
-                        Image(systemName: "satellite.fill")
+                        Image(systemName: "globe.americas.fill")
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(Self.accent)
                         Text(context.state.name)
@@ -93,7 +93,7 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
                 HStack(spacing: 10) {
                     Text(String(format: "RX %.3f", Double(context.state.rxMHzX1000) / 1000.0))
                         .monospacedDigit()
-                    Text(String(format: "TX %.3f", Double(context.state.txMHzX1000) / 1000.0))
+                    Text(context.state.transmitLabel)
                         .monospacedDigit()
                 }
                 .font(.caption2)
@@ -105,12 +105,12 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
             .activitySystemActionForegroundColor(Self.accent)
         } dynamicIsland: { context in
             let dir = Self.ordinalDirection(fromAzimuthDegrees: context.state.azDeg)
-            let timeLine = Self.formatDurationShort(from: context.state.countdown) ?? ""
+            let timeLine = context.isStale ? "Tracking data stale" : Self.formatDurationShort(from: context.state.countdown) ?? ""
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Image(systemName: "satellite.fill")
+                            Image(systemName: "globe.americas.fill")
                                 .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(Self.accent)
                             Text(context.state.name)
@@ -157,7 +157,7 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
                                     .foregroundColor(.secondary)
                                     .monospacedDigit()
                             }
-                            Text(String(format: "TX %.3f", Double(context.state.txMHzX1000) / 1000.0))
+                            Text(context.state.transmitLabel)
                                 .font(.caption)
                                 .monospacedDigit()
                         }
@@ -167,11 +167,11 @@ struct FieldHTSatelliteLiveActivityWidget: Widget {
                 Text(dir)
                     .font(.caption)
             } compactTrailing: {
-                Text(timeLine.isEmpty ? "El \(context.state.elDeg)°" : timeLine)
+                Text(context.isStale ? "Stale" : (timeLine.isEmpty ? "El \(context.state.elDeg)°" : timeLine))
                     .font(.caption2)
                     .lineLimit(1)
             } minimal: {
-                Image(systemName: "satellite.fill")
+                Image(systemName: "globe.americas.fill")
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(Self.accent)
             }

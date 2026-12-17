@@ -24,13 +24,17 @@ struct ReviewedChannelPlanView: View {
         }
         let compatible = candidates.filter { $0.issues.isEmpty }
         let selected = compatible.filter { !deselected.contains($0.index) }.map(\.channel)
-        let writes = ReviewedChannelWrite.allocate(selected, to: review.slots, allowingReplacement: allowReplacement)
+        let writes = review.plan.preservesSlots
+            ? ReviewedChannelWrite.assignExact(selected, to: review.slots, allowingReplacement: allowReplacement)
+            : ReviewedChannelWrite.allocate(selected, to: review.slots, allowingReplacement: allowReplacement)
         Form {
             Section("Destination") {
                 LabeledContent("Memory Group", value: review.groupName)
                 Toggle("Allow Replacing Occupied Slots", isOn: $allowReplacement)
                 if selected.count > writes.count {
-                    Text("\(selected.count - writes.count) selected channels won’t fit in the destination group.")
+                    Text(review.plan.preservesSlots
+                         ? "Some requested slots are occupied, locked, or unchanged."
+                         : "\(selected.count - writes.count) selected channels won’t fit in the destination group.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -103,7 +107,7 @@ struct ReviewedChannelPlanView: View {
                 }
             }
         }
-        .navigationTitle("Review Channel Import")
+        .navigationTitle("Review Import")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {

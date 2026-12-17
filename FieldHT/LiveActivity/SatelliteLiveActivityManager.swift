@@ -7,6 +7,7 @@ import Foundation
 @MainActor
 final class SatelliteLiveActivityManager {
     static let shared = SatelliteLiveActivityManager()
+    private static let staleInterval: TimeInterval = 30
 
     #if os(iOS) && !targetEnvironment(macCatalyst) && canImport(ActivityKit)
     private var activity: Activity<SatelliteTrackingAttributes>?
@@ -32,17 +33,7 @@ final class SatelliteLiveActivityManager {
         guard #available(iOS 16.1, *) else { return false }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return false }
 
-        // End any existing activities (best-effort).
-        let oldActivities = Activity<SatelliteTrackingAttributes>.activities
-        activity = nil
-        lastUpdateAt = nil
-        if !oldActivities.isEmpty {
-            Task {
-                for a in oldActivities {
-                    await a.end(nil, dismissalPolicy: .immediate)
-                }
-            }
-        }
+        end()
 
         let attrs = SatelliteTrackingAttributes(satId: satId)
         do {
@@ -50,7 +41,7 @@ final class SatelliteLiveActivityManager {
             if #available(iOS 16.2, *) {
                 activity = try Activity.request(
                     attributes: attrs,
-                    content: .init(state: state, staleDate: nil),
+                    content: .init(state: state, staleDate: Date().addingTimeInterval(Self.staleInterval)),
                     pushType: nil
                 )
             } else {
@@ -84,7 +75,7 @@ final class SatelliteLiveActivityManager {
 
         lastUpdateAt = Date()
         Task {
-            await activity.update(.init(state: contentState, staleDate: nil))
+            await activity.update(.init(state: contentState, staleDate: Date().addingTimeInterval(Self.staleInterval)))
         }
         #else
         _ = state
@@ -92,15 +83,22 @@ final class SatelliteLiveActivityManager {
         #endif
     }
 
-    func end() async {
+    /// Snapshot before yielding. A new pass can start on this same main-actor turn.
+    @discardableResult
+    func end() -> Task<Void, Never>? {
         #if os(iOS) && !targetEnvironment(macCatalyst) && canImport(ActivityKit)
-        guard #available(iOS 16.1, *) else { return }
-        let activities = Activity<SatelliteTrackingAttributes>.activities
-        self.activity = nil
-        self.lastUpdateAt = nil
-        for a in activities {
-            await a.end(nil, dismissalPolicy: .immediate)
+        var old = Activity<SatelliteTrackingAttributes>.activities
+        if let activity, !old.contains(where: { $0.id == activity.id }) { old.append(activity) }
+        activity = nil
+        lastUpdateAt = nil
+        guard !old.isEmpty else { return nil }
+        return Task {
+            for previous in old {
+                await previous.end(nil, dismissalPolicy: .immediate)
+            }
         }
+        #else
+        return nil
         #endif
     }
 
