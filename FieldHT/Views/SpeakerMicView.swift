@@ -104,9 +104,6 @@ struct SpeakerMicView: View {
         Group {
             if !radioManager.isConnected {
                 NotConnectedView()
-            } else if viewModel.isLoading {
-                ProgressView("Loading accessory settings...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if viewModel.settings != nil {
                 Form {
                     Section {
@@ -213,10 +210,9 @@ struct SpeakerMicView: View {
 
                     Section {
                         Picker(selection: hmSpeakerBinding) {
-                            Text("Automatic").tag(0)
-                            Text("On").tag(1)
-                            Text("Off").tag(2)
-                            Text("Squelch").tag(3)
+                            ForEach(RadioPresentation.speakerMicAudioOptions) { option in
+                                Text(option.label).tag(option.value)
+                            }
                         } label: {
                             Label("Speaker-Mic Audio", systemImage: "speaker.wave.3")
                         }
@@ -227,7 +223,7 @@ struct SpeakerMicView: View {
                                     Text(option.label).tag(option.value)
                                 }
                             } label: {
-                                Label("BT Mic Gain", systemImage: "mic.and.signal.meter")
+                                Label("Bluetooth Mic Gain", systemImage: "mic.and.signal.meter")
                             }
 
                             Picker(selection: aghfpCallModeBinding) {
@@ -240,7 +236,10 @@ struct SpeakerMicView: View {
                     } header: {
                         Text("Audio Routing")
                     } footer: {
-                        Text("Automatic preserves the radio's normal routing. Headset Mode selects Voice or Phone behavior for supported Bluetooth headsets.")
+                        Text("Automatic follows the radio’s routing. Bluetooth Mic Gain adjusts the connected microphone.")
+                        if radioManager.isBluetoothAudioConnected {
+                            Text("Headset Mode controls how the radio presents Bluetooth audio to a headset or car kit.")
+                        }
                     }
 
                 }

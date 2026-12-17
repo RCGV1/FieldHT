@@ -4,11 +4,12 @@ A native SwiftUI desktop app for macOS 14 or later. Radio control and packet
 encoding are shared with the iPhone app; the desktop app adds Bluetooth Classic
 audio through the radio's BS AOC service.
 
-Radio, Connect and Settings follow the iPhone app's organization and shared
-setting labels. The Mac uses a native sidebar, Channel A/B cards, an inline
-channel table, and keyboard navigation. Audio, Digital and Activity live in a
-separate Mac Tools section. Command-1/2/3 opens Radio/Connect/Settings;
-Command-4/5 opens Audio/Digital; Command-comma opens Settings.
+Radio, Channels, Connect and Settings follow the iPhone app's organization and
+shared setting labels. The Mac uses a native sidebar, Channel A/B cards in
+Radio, and a dedicated Channels workspace for memory groups and bulk entry.
+Audio, Digital and Activity live in a separate Mac Tools section. Command-1/2/3 opens Radio/Connect/Settings;
+Command-4/5 opens Audio/Digital, Command-6 opens Channels, and Command-comma
+opens Settings.
 
 ## Build and Run
 
@@ -73,7 +74,7 @@ This is not support for DMR, arbitrary RF modulation, XARA, DART or FT8.
 
 ## Channel and Beacon Settings
 
-Use Radio > Bulk Channels to paste or import UTF-8 CSV with the columns
+Use Channels > Bulk Channels to paste or import UTF-8 CSV with the columns
 `slot,rx,tx,name`. Slots start at 1 and frequencies are in MHz. Blank fields
 retain the current slot's values, and a new channel without a TX frequency is
 receive-only. Preview the rows before programming. The app reads back each

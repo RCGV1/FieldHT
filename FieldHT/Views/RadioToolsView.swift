@@ -8,7 +8,7 @@ struct RadioToolsView: View {
         List {
             Section {
                 if controller.deviceInfo.supportsRadio {
-                    NavigationLink { FMRadioView(controller: controller) } label: { Label("FM Broadcast Radio", systemImage: "radio") }
+                    NavigationLink { FMRadioView(controller: controller) } label: { Label("FM Broadcast Radio", image: "UVProOutline") }
                 }
                 NavigationLink { RadioPairingsView(controller: controller) } label: { Label("Radio Bluetooth Pairings", systemImage: "link") }
                 NavigationLink { RadioFirmwareView(controller: controller) } label: { Label("Radio Firmware", systemImage: "cpu") }
@@ -164,7 +164,7 @@ private struct RadioBackupView: View {
                 Button("Create Full Backup", systemImage: "square.and.arrow.up") { Task { await capture() } }
                 Button("Restore from Backup", systemImage: "square.and.arrow.down") { importing = true }
             } footer: {
-                Text("Includes every memory group, VFOs, radio settings, and programmable buttons. Bluetooth pairings are excluded. Restore requires matching hardware and firmware.")
+                Text("Includes memory groups, radio settings, programmable buttons, readable VFO slots and startup text where supported. Bluetooth pairings are excluded. Restore requires matching hardware and firmware.")
             }
             if !progressLabel.isEmpty {
                 Section { ProgressView(progressLabel, value: progress).accessibilityValue("\(Int(progress * 100)) percent") }
@@ -199,7 +199,7 @@ private struct RadioBackupView: View {
             }
             Button("Cancel", role: .cancel) { importedBackup = nil }
         } message: { _ in
-            Text("This replaces all memory groups, VFOs, settings, and buttons with the selected backup. Keep the radio powered on and nearby until complete.")
+            Text("This restores the memory groups and settings included in the selected backup. Keep the radio powered on and nearby until complete.")
         }
     }
 

@@ -9,7 +9,8 @@ struct APRSSettingsIssueTests {
         let connection = try readSource("FieldHT/Command/CommandConnection.swift")
         let encoder = try readSource("FieldHT/Protocol/ProtocolEncoder.swift")
 
-        try expect(beaconView.contains("Enable BSS / APRS"), "Digital modes need an explicit enable switch.")
+        try expect(!beaconView.contains("Enable BSS / APRS"), "Do not imply BASIC 43 reads the handset APRS format.")
+        try expect(beaconView.contains("packetFormat = confirmed.packetFormat"), "Use the confirmed packet format after saving.")
         try expect(beaconView.contains("Packet Format"), "APRS and BSS need a clear format selector.")
         try expect(beaconView.contains("KISS TNC"), "APRS settings need a KISS TNC switch.")
         try expect(beaconView.contains("Transmit Channel"), "APRS settings need a dedicated transmit channel.")

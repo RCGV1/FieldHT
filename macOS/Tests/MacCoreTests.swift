@@ -206,10 +206,12 @@ private final class MockTransport: MacControlTransport {
     var onDisconnect: ((Error?) -> Void)?
     var writes = [Data]()
     var disconnects = 0
+    var onWrite: (() throws -> Void)?
     var holdWrites = false
     var writeGate: CheckedContinuation<Void, Never>?
     func send(_ data: Data) async throws {
         writes.append(data)
+        try onWrite?()
         if holdWrites { await withCheckedContinuation { writeGate = $0 } }
     }
     func disconnect() { isConnected = false; disconnects += 1; onDisconnect?(nil) }
@@ -228,11 +230,14 @@ final class MacCommandTests: XCTestCase {
             XCTFail("Expected timeout")
         } catch { }
         XCTAssertTrue(transport.isConnected); XCTAssertEqual(transport.disconnects, 0)
-        let next = Task { try await client.request(.readSettings) }
-        for _ in 0..<30 { await Task.yield() }
-        try transport.reply(.readStatus, body: Data([99]))
-        try transport.reply(.readSettings, body: Data([42]))
-        let result = try await next.value; XCTAssertEqual(result, Data([42]))
+        // Deliver the delayed reply while the new command is actually outstanding.
+        // A fixed number of yields could exceed the short timeout on busy runners.
+        transport.onWrite = { [unowned transport] in
+            try transport.reply(.readStatus, body: Data([99]))
+            try transport.reply(.readSettings, body: Data([42]))
+        }
+        let result = try await client.request(.readSettings)
+        XCTAssertEqual(result, Data([42]))
         let writes = transport.writes.count
         do { _ = try await client.request(.readStatus); XCTFail("Quarantined command reused") } catch { }
         XCTAssertEqual(transport.writes.count, writes)

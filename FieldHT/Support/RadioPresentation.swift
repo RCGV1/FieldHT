@@ -8,6 +8,15 @@ public struct RadioChoice: Identifiable, Equatable {
 }
 
 public enum RadioPresentation {
+    public static func kissTimingLabel(_ value: Int) -> String {
+        value == 0 ? "Default" : "\(value * 10) ms"
+    }
+
+    public static func kissTimingChoices(current: Int) -> [Int] {
+        let known = Array(0...200)
+        return known.contains(current) ? known : known + [current]
+    }
+
     public static let screenTimeoutOptions: [RadioChoice] = [
         RadioChoice(value: 31, label: "Never"),
         RadioChoice(value: 3, label: "3 seconds"),
@@ -51,6 +60,44 @@ public enum RadioPresentation {
         return choices + [RadioChoice(value: current, label: "Current setting (\(current))")]
     }
 
+    // Stock v147 doubles the shutdown interval at each step from raw 1 through 7.
+    public static let autoPowerOffOptions: [RadioChoice] = [
+        RadioChoice(value: 0, label: "Off"),
+        RadioChoice(value: 1, label: "15 minutes"),
+        RadioChoice(value: 2, label: "30 minutes"),
+        RadioChoice(value: 3, label: "1 hour"),
+        RadioChoice(value: 4, label: "2 hours"),
+        RadioChoice(value: 5, label: "4 hours"),
+        RadioChoice(value: 6, label: "8 hours"),
+        RadioChoice(value: 7, label: "16 hours")
+    ]
+
+    private static let radioSpeakerOptions: [RadioChoice] = [
+        RadioChoice(value: 0, label: "Automatic"),
+        RadioChoice(value: 1, label: "On"),
+        RadioChoice(value: 2, label: "Off")
+    ]
+
+    public static func radioSpeakerChoices(current: Int) -> [RadioChoice] {
+        // The v147 menu shows raw 3 as Auto. Retain it until the user selects a stock value.
+        if current == 3 {
+            return radioSpeakerOptions + [RadioChoice(value: 3, label: "Automatic (current)")]
+        }
+        return includingCurrent(current, in: radioSpeakerOptions)
+    }
+
+    public static let speakerMicAudioOptions = radioSpeakerOptions + [
+        RadioChoice(value: 3, label: "Squelch (SQ)")
+    ]
+
+    private static let voxDelayOptions: [RadioChoice] = (0...5).map { value in
+        RadioChoice(value: value, label: "\(500 * (value + 1)) ms")
+    }
+
+    public static func voxDelayChoices(current: Int) -> [RadioChoice] {
+        includingCurrent(current, in: voxDelayOptions)
+    }
+
     public static let txHoldOptions: [RadioChoice] = [
         RadioChoice(value: 0, label: "Off")
     ] + (1...10).map { value in
@@ -59,8 +106,12 @@ public enum RadioPresentation {
 
     public static let txLimitOptions: [RadioChoice] = [
         RadioChoice(value: 0, label: "Off")
-    ] + (1...30).map { value in
+    ] + [1, 2, 3, 4, 5, 6, 12, 18, 24, 30].map { value in
         RadioChoice(value: value, label: "\(value * 10) seconds")
+    }
+
+    public static func txLimitChoices(current: Int) -> [RadioChoice] {
+        includingCurrent(current, in: txLimitOptions)
     }
 
     public static let micGainOptions: [RadioChoice] = (0...7).map { value in

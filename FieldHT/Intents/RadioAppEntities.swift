@@ -22,7 +22,6 @@ struct ZoneEntity: AppEntity {
         DisplayRepresentation(title: LocalizedStringResource(stringLiteral: name))
     }
 
-    var zoneIndex: Int { Int(id) ?? 0 }
 }
 
 struct ZoneQuery: EntityStringQuery {
@@ -31,7 +30,7 @@ struct ZoneQuery: EntityStringQuery {
             RadioIntentBridge.shared.manager?.regionNames ?? []
         }
         return identifiers.compactMap { id in
-            guard let index = Int(id), index < names.count else { return nil }
+            guard let index = Int(id), names.indices.contains(index) else { return nil }
             return ZoneEntity(id: id, name: names[index])
         }
     }
@@ -75,7 +74,6 @@ struct ChannelEntity: AppEntity {
         )
     }
 
-    var channelID: Int { Int(id) ?? 0 }
 }
 
 struct ChannelQuery: EntityStringQuery {
@@ -85,7 +83,7 @@ struct ChannelQuery: EntityStringQuery {
         }
         let byID = Dictionary(uniqueKeysWithValues: channels.map { (String($0.channelID), $0) })
         return identifiers.compactMap { id in
-            guard let ch = byID[id] else { return nil }
+            guard let ch = byID[id], ch.channelID < 250, ch.rxFreq > 0 else { return nil }
             return ChannelEntity(id: id, name: ch.name, frequency: ch.rxFreq)
         }
     }
@@ -95,7 +93,7 @@ struct ChannelQuery: EntityStringQuery {
             RadioIntentBridge.shared.manager?.channels ?? []
         }
         // Exclude special VFO (251, 252) and NOAA (253) channel IDs.
-        return channels.filter { $0.channelID < 250 }.map {
+        return channels.filter { (0..<250).contains($0.channelID) && $0.rxFreq > 0 }.map {
             ChannelEntity(id: String($0.channelID), name: $0.name, frequency: $0.rxFreq)
         }
     }
@@ -107,7 +105,7 @@ struct ChannelQuery: EntityStringQuery {
         }
         let query = string.lowercased()
         return channels
-            .filter { $0.channelID < 250 && $0.name.lowercased().contains(query) }
+            .filter { (0..<250).contains($0.channelID) && $0.rxFreq > 0 && $0.name.lowercased().contains(query) }
             .map { ChannelEntity(id: String($0.channelID), name: $0.name, frequency: $0.rxFreq) }
     }
 }

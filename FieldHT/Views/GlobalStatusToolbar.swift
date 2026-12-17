@@ -31,72 +31,65 @@ struct GlobalStatusToolbar: View {
     }
     
     var body: some View {
-        HStack(spacing: 12) {
+        ViewThatFits(in: .horizontal) {
+            readings(showVoltage: true)
+            readings(showVoltage: false)
+            readings(showVoltage: false, compact: true)
+        }
+        .padding(.horizontal, 6)
+        .font(.caption)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func readings(showVoltage: Bool, compact: Bool = false) -> some View {
+        HStack(spacing: 6) {
             HStack(spacing: 4) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                Text(statusText)
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundColor(statusColor)
-            }
-            
-            Divider()
-                .frame(height: 12)
-            
-            if hasValidBattery {
-                HStack(spacing: 4) {
-                    Image(systemName: batteryIcon)
-                        .foregroundColor(batteryColor)
-                    .font(.caption)
-                    Text("\(radioManager.batteryLevel)%")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    if hasValidVoltage {
-                        Text(String(format: "(%.1fV)", radioManager.batteryVoltage))
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
+                Circle().fill(statusColor).frame(width: 7, height: 7)
+                if !compact || statusText != "Standby" {
+                    Text(statusText).fontWeight(.semibold)
+                } else {
+                    Text("Idle").fontWeight(.semibold)
                 }
-            } else {
-                Label("Battery --", systemImage: "battery.slash")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
-
-            if radioManager.hmBatteryLevel > 0,
-               radioManager.isSpeakerMicConnected {
-                Divider()
-                    .frame(height: 12)
-
+            Divider().frame(height: 12)
+            if let level = radioManager.batteryLevel {
                 HStack(spacing: 4) {
-                    Image(systemName: "mic.fill")
-                        .font(.caption)
-                        .foregroundColor(radioManager.hmBatteryLevel > 25 ? .green : (radioManager.hmBatteryLevel > 10 ? .orange : .red))
+                    Image(systemName: batteryIcon(level))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(batteryColor(level), Color.primary)
+                        .accessibilityHidden(true)
+                    Text("\(level)%")
+                        .monospacedDigit()
+                        .accessibilityLabel("Radio battery \(level) percent")
                 }
-                .accessibilityLabel("Speaker mic connected")
+            } else if !hasValidVoltage {
+                Text("—").accessibilityLabel("Radio battery unavailable")
             }
-
+            if hasValidVoltage && (showVoltage || radioManager.batteryLevel == nil) {
+                Text(String(format: "%.1f V", radioManager.batteryVoltage))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary.opacity(0.78))
+            }
+            if radioManager.hmBatteryLevel > 0, radioManager.isSpeakerMicConnected {
+                Image(systemName: "mic.fill")
+                    .foregroundStyle(batteryColor(radioManager.hmBatteryLevel))
+                    .accessibilityLabel("Speaker mic connected")
+            }
             if radioManager.isBluetoothAudioConnected {
-                Divider()
-                    .frame(height: 12)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "phone.connection.fill")
-                        .font(.caption)
-                        .foregroundColor(.blue)
-                }
-                .accessibilityLabel("Bluetooth audio connected")
+                Image(systemName: "phone.connection.fill")
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Bluetooth audio connected")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(.thinMaterial, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
-    
-    private var batteryIcon: String {
-        let level = radioManager.batteryLevel
+
+    private var hasValidVoltage: Bool {
+        radioManager.batteryVoltage > 0
+    }
+
+    private func batteryIcon(_ level: Int) -> String {
         if level > 75 { return "battery.100" }
         if level > 50 { return "battery.75" }
         if level > 25 { return "battery.50" }
@@ -104,16 +97,7 @@ struct GlobalStatusToolbar: View {
         return "battery.0"
     }
 
-    private var hasValidBattery: Bool {
-        (1...100).contains(radioManager.batteryLevel)
-    }
-
-    private var hasValidVoltage: Bool {
-        radioManager.batteryVoltage > 0
-    }
-
-    private var batteryColor: Color {
-        let level = radioManager.batteryLevel
+    private func batteryColor(_ level: Int) -> Color {
         if level > 25 { return .green }
         if level > 10 { return .orange }
         return .red

@@ -64,6 +64,36 @@ public struct PFEffectType: RawRepresentable, Codable, Hashable, Equatable {
         Self.knownCases.contains(self)
     }
 
+    public func displayName(firmwareVersion: Int) -> String {
+        guard firmwareVersion == 147 else { return displayName }
+        switch rawValue {
+        case 24: return "Toggle VOX"
+        case 25: return "Toggle KISS TNC"
+        case 27: return "Toggle Memory/VFO"
+        case 28: return "Toggle Reverse Frequency"
+        case 29: return "Squelch Up"
+        case 30: return "Squelch Down"
+        case 31: return "Open Squelch Level"
+        case 32: return "Toggle Audio Relay"
+        default: return displayName
+        }
+    }
+
+    public func shortName(firmwareVersion: Int) -> String {
+        guard firmwareVersion == 147 else { return shortName }
+        switch rawValue {
+        case 24: return "VOX"
+        case 25: return "KISS TNC"
+        case 27: return "Memory/VFO"
+        case 28: return "Reverse Freq"
+        case 29: return "Squelch Up"
+        case 30: return "Squelch Down"
+        case 31: return "Squelch Level"
+        case 32: return "Audio Relay"
+        default: return shortName
+        }
+    }
+
     public var displayName: String {
         switch rawValue {
         case 0: return "Disable"

@@ -53,6 +53,7 @@ struct FieldHTMacApp: App {
                 Divider()
                 Button("Audio") { page = .audio }.keyboardShortcut("4")
                 Button("Digital") { page = .digital }.keyboardShortcut("5")
+                Button("Channels") { page = .channels }.keyboardShortcut("6")
             }
             CommandMenu("Radio") {
                 Button("Refresh Paired Radios") { session.refreshDevices() }.keyboardShortcut("r", modifiers: [.command, .shift])

@@ -19,6 +19,8 @@ public struct TrustedBluetoothDevice: Identifiable, Equatable, Sendable {
 
 public enum RadioMaintenanceError: LocalizedError {
     case invalidPayload
+    case invalidV147Station
+    case fmUnconfirmed
     case unsupportedFrequency
     case operationInProgress
     case radioBusy
@@ -26,6 +28,8 @@ public enum RadioMaintenanceError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidPayload: return "The radio returned an invalid response."
+        case .invalidV147Station: return "Use 87.0 to 108.0 MHz in 0.1 MHz steps."
+        case .fmUnconfirmed: return "The radio didn’t confirm the change. Refresh to check its current status."
         case .unsupportedFrequency: return "Enter an FM broadcast frequency between 64 and 108 MHz."
         case .operationInProgress: return "Wait for the radio backup or restore to finish."
         case .radioBusy: return "Stop scanning and transmitting before backing up or restoring the radio."

@@ -3,6 +3,17 @@ import XCTest
 @testable import FieldHT
 
 final class APRSReceiveTests: XCTestCase {
+    func testIGateLoginRequiresExactVerificationForConfiguredCallsign() {
+        let parse = { (line: String) in APRSIGateService.loginResult(line, expectedCallsign: "N0CALL-7") }
+        XCTAssertEqual(parse("# logresp n0call-7 verified, server TEST"), true)
+        XCTAssertEqual(parse("# logresp N0CALL-7 unverified, server TEST"), false)
+        XCTAssertEqual(parse("# logresp N0CALL-7 invalid"), false)
+        XCTAssertEqual(parse("# logresp N0CALL-7"), false)
+        XCTAssertEqual(parse("# logresp OTHER verified, server TEST"), false)
+        XCTAssertNil(parse("# server banner"))
+        XCTAssertNil(parse("W1AW>APRS:>logresp N0CALL-7 verified"))
+    }
+
     func testFragmentMissingItsAdvertisedChannelThrows() {
         XCTAssertThrowsError(try ProtocolDecoder.decodeTncDataFragment(Data([0xC0]))) { error in
             guard case BitfieldError.endOfStream = error else {

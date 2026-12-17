@@ -5,8 +5,18 @@ struct QuickChannelScanTests {
     static func main() throws {
         let source = try readSource("FieldHT/ViewModels/RadioManager.swift")
 
-        try expect(source.contains("try await controller.toggleScan()"),
-                   "Quick Scan must use the radio's dedicated channel-scan action.")
+        let controller = try readSource("FieldHT/RadioController.swift")
+        let scan = controller.components(separatedBy: "func setMemoryScanning(").dropFirst().first?
+            .components(separatedBy: "    // MARK:").first ?? ""
+        try expect(source.contains("try await setScanningAndVerify(shouldScan)") &&
+                   source.contains("try await controller.setMemoryScanning(requested)"),
+                   "Quick Scan must use the verified memory scan path.")
+        try expect(scan.contains("guard desired != current.isScan"),
+                   "An already matching scan state must not be toggled again.")
+        try expect(scan.components(separatedBy: "try await connection.executePFAction(12)").count == 2,
+                   "Quick Scan must issue exactly one v147 scan action.")
+        try expect(scan.contains("if status.isScan == desired"),
+                   "Quick Scan must confirm live scan status before reporting success.")
         try expect(!source.contains("updatedSettings.scan = shouldScan"),
                    "Quick Scan must not fake scanning by only rewriting the settings bit.")
         try expect(!source.contains("try await controller.setRadioMode(0)"),

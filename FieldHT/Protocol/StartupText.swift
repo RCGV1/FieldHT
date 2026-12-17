@@ -1,8 +1,25 @@
 import Foundation
 
+/// Stock v147 uses the low three bytes as RGB. All-zero RGB selects the default foreground.
+public enum StartupTextColor {
+    public static func rgb(_ word: UInt32) -> UInt32? {
+        let value = word & 0x00FF_FFFF
+        return value == 0 ? nil : value
+    }
+
+    public static func encode(rgb: UInt32, preserving original: UInt32) -> UInt32 {
+        defaultWord(preserving: original) | (rgb & 0x00FF_FFFF)
+    }
+
+    public static func defaultWord(preserving original: UInt32) -> UInt32 {
+        original & 0xFF00_0000
+    }
+}
+
 public struct StartupText: Equatable, Sendable {
     // Keep the command body and status-prefixed reply inside the GAIA envelope.
     public static let maxTextBytes = 250
+    public static let maxLines = 6
     public let text: String
     public let color: UInt32
 
@@ -27,25 +44,36 @@ public struct StartupText: Equatable, Sendable {
 
     public static func supports(firmwareVersion: Int) -> Bool { firmwareVersion == 147 }
 
+    // The v147 startup renderer splits on LF only. Leave spaces and empty rows intact.
+    public static func normalizedLineEndings(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    public static func lineCount(in text: String) -> Int {
+        text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+    }
+
     public static func validate(_ text: String) throws {
         guard text.utf8.count <= maxTextBytes else { throw Failure.tooLong }
-        guard text.unicodeScalars.filter({ $0.value == 10 }).count < 6 else { throw Failure.tooManyLines }
+        guard lineCount(in: text) <= maxLines else { throw Failure.tooManyLines }
         guard !text.unicodeScalars.contains(where: { $0.value != 10 && CharacterSet.controlCharacters.contains($0) }) else {
             throw Failure.controlCharacter
         }
     }
 
     @MainActor
-    public static func save(_ text: String, replacing previous: StartupText,
+    public static func save(_ text: String, color: UInt32? = nil, replacing previous: StartupText,
                             read: () async throws -> StartupText, write: (Data) async throws -> Void) async throws -> StartupText {
+        let text = normalizedLineEndings(text)
         try validate(text)
         let current = try await read()
         guard current == previous else { throw Failure.changed }
-        guard !current.text.utf8.elementsEqual(text.utf8) else { return current }
-        let header = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: current.color >> $0) }
+        let newColor = color.map { StartupTextColor.encode(rgb: $0, preserving: current.color) } ?? current.color
+        guard newColor != current.color || !current.text.utf8.elementsEqual(text.utf8) else { return current }
+        let header = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: newColor >> $0) }
         try await write(Data(header) + Data(text.utf8))
         let confirmed = try await read()
-        guard confirmed.color == current.color, confirmed.text.utf8.elementsEqual(text.utf8) else { throw Failure.unconfirmed }
+        guard confirmed.color == newColor, confirmed.text.utf8.elementsEqual(text.utf8) else { throw Failure.unconfirmed }
         return confirmed
     }
 

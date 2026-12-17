@@ -100,11 +100,13 @@ enum AIChannelImporter {
             statusUpdate("Parsing ICS-205 table\u{2026}")
             if let structuredChannels = try parseStructuredPDFChannels(from: url), !structuredChannels.isEmpty {
                 print("[ChannelImport] Structured PDF parser produced \(structuredChannels.count) channel(s)")
+                #if DEBUG
                 for (index, channel) in structuredChannels.enumerated() {
                     let txTone = channel.txSubAudio?.frequencyValue ?? 0
                     let rxTone = channel.rxSubAudio?.frequencyValue ?? 0
                     print("[ChannelImport][Structured][\(index)] name=\(channel.name) rx=\(channel.rxFreq) tx=\(channel.txFreq) txTone=\(txTone) rxTone=\(rxTone)")
                 }
+                #endif
                 return structuredChannels
             }
             print("[ChannelImport] Structured PDF parser returned no channels; falling back to model parsing")
@@ -113,11 +115,13 @@ enum AIChannelImporter {
         statusUpdate("Reading file\u{2026}")
         if let deterministicChannels = try parseDeterministicChannels(from: url), !deterministicChannels.isEmpty {
             print("[ChannelImport] Deterministic parser produced \(deterministicChannels.count) channel(s)")
+            #if DEBUG
             for (index, channel) in deterministicChannels.enumerated() {
                 let txTone = channel.txSubAudio?.frequencyValue ?? 0
                 let rxTone = channel.rxSubAudio?.frequencyValue ?? 0
                 print("[ChannelImport][Deterministic][\(index)] name=\(channel.name) rx=\(channel.rxFreq) tx=\(channel.txFreq) txTone=\(txTone) rxTone=\(rxTone)")
             }
+            #endif
             return deterministicChannels
         }
 
@@ -176,10 +180,12 @@ enum AIChannelImporter {
         }
 
         print("[ChannelImport][Model][P1] \(parsedFreqs.count) channel(s)")
+        #if DEBUG
         for (i, p) in parsedFreqs.enumerated() {
             print("[ChannelImport][Model][P1][\(i)] reasoning: \(p.reasoning)")
             print("[ChannelImport][Model][P1][\(i)] name=\(p.name) rx=\(p.rxFreqMHz) tx=\(p.txFreqMHz) narrow=\(p.narrowBand) rxOnly=\(p.rxOnly)")
         }
+        #endif
 
         guard !parsedFreqs.isEmpty else { throw AIImportError.noChannelsFound }
 
@@ -230,10 +236,12 @@ enum AIChannelImporter {
         }
 
         print("[ChannelImport][Model][P2] \(parsedTones.count) tone pair(s)")
+        #if DEBUG
         for (i, t) in parsedTones.enumerated() {
             print("[ChannelImport][Model][P2][\(i)] reasoning: \(t.reasoning)")
             print("[ChannelImport][Model][P2][\(i)] txTone=\(t.txToneHz) rxTone=\(t.rxToneHz)")
         }
+        #endif
 
         // MARK: Merge & Build Channels
         statusUpdate("Processing results\u{2026}")
@@ -242,7 +250,9 @@ enum AIChannelImporter {
         for (index, freq) in parsedFreqs.enumerated() {
             let rxFreq = freq.rxFreqMHz
             guard (50.0...1300.0).contains(rxFreq) else {
+                #if DEBUG
                 print("[ChannelImport][Model][\(index)] DROPPED — rxFreq \(rxFreq) out of range")
+                #endif
                 continue
             }
 
@@ -257,7 +267,9 @@ enum AIChannelImporter {
             if (50.0...1300.0).contains(modelTx) && txRxDelta <= 26.0 && !invalidRepeaterDirection {
                 txFreq = modelTx
             } else {
+                #if DEBUG
                 print("[ChannelImport][Model][\(index)] tx \(modelTx) rejected (delta=\(txRxDelta), negativeRepeaterDirection=\(invalidRepeaterDirection)) — inferred \(inferred)")
+                #endif
                 txFreq = inferred
             }
 
@@ -271,7 +283,9 @@ enum AIChannelImporter {
             let txSubAudio: SubAudio? = effectiveTxTone > 0 ? .frequency(effectiveTxTone) : nil
             let rxSubAudio: SubAudio? = effectiveRxTone > 0 ? .frequency(effectiveRxTone) : nil
 
+            #if DEBUG
             print("[ChannelImport][Model][\(index)] final → rx=\(rxFreq) tx=\(txFreq) txTone=\(effectiveTxTone) rxTone=\(effectiveRxTone)")
+            #endif
 
             channels.append(Channel(
                 channelID: index,
@@ -359,7 +373,7 @@ enum AIChannelImporter {
 
     // MARK: - Structured ICS-205 PDF Parsing
 
-    private static func parseStructuredPDFChannels(from url: URL) throws -> [Channel]? {
+    static func parseStructuredPDFChannels(from url: URL) throws -> [Channel]? {
         guard let document = PDFDocument(url: url) else { throw AIImportError.cannotReadFile }
 
         let selectionText = (0..<document.pageCount)
@@ -434,16 +448,16 @@ enum AIChannelImporter {
 
             let txTone = Self.parseTone(txToneText)
             let rxTone = Self.parseTone(rxToneText)
-            let modulation: ModulationType = modeText == "D" ? .dmr : .fm
+            let modulation: ModulationType = modeText.uppercased() == "D" ? .dmr : .fm
             let bandwidth: BandwidthType = (rxNW.uppercased() == "N" || txNW.uppercased() == "N") ? .narrow : .wide
             let name = Self.extractICS205Name(from: rawNameSegment, fallbackChannelNumber: channelNumber)
 
             parsedChannels.append(Channel(
                 channelID: parsedChannels.count,
                 txMod: modulation,
-                txFreq: txFreq.rounded3,
+                txFreq: txFreq,
                 rxMod: modulation,
-                rxFreq: rxFreq.rounded3,
+                rxFreq: rxFreq,
                 txSubAudio: txTone > 0 ? .frequency(txTone) : nil,
                 rxSubAudio: rxTone > 0 ? .frequency(rxTone) : nil,
                 scan: true,
@@ -458,7 +472,7 @@ enum AIChannelImporter {
                 fixedBandwidth: false,
                 fixedTxPower: false,
                 mute: false,
-                name: String(name.prefix(10))
+                name: ProtocolEncoder.channelNameForWire(name)
             ))
         }
 
@@ -481,21 +495,19 @@ enum AIChannelImporter {
         let bandwidthColumn: Int?
     }
 
-    private static func parseDeterministicChannels(from url: URL) throws -> [Channel]? {
+    static func parseDeterministicChannels(from url: URL) throws -> [Channel]? {
         switch url.pathExtension.lowercased() {
         case "csv", "tsv", "txt":
             let text = try readPlainText(from: url)
-            return parseDelimitedChannels(from: text)
+            return try parseDelimitedChannels(from: text)
         default:
             return nil
         }
     }
 
-    private static func parseDelimitedChannels(from text: String) -> [Channel]? {
-        let rawLines = text.components(separatedBy: .newlines)
-        let lines = rawLines
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private static func parseDelimitedChannels(from text: String) throws -> [Channel]? {
+        // A leading or trailing tab represents an empty field and must not shift columns.
+        let lines = text.trimmingPrefix("\u{FEFF}").split(whereSeparator: \.isNewline).map(String.init)
 
         guard let mapping = detectDelimitedHeader(in: lines) else {
             return nil
@@ -509,23 +521,31 @@ enum AIChannelImporter {
             }
 
             let rxText = value(at: mapping.rxColumn, in: cells)
-            guard let rxFreq = parseFrequency(rxText), (50...1300).contains(rxFreq) else {
+            guard let rxFreq = parseFrequency(rxText), rxFreq >= 50, ChannelPlan.isRadioFrequency(rxFreq) else {
                 continue
             }
 
             let txText = value(at: mapping.txColumn, in: cells)
             let offsetText = value(at: mapping.offsetColumn, in: cells)
-            let txDisable = mapping.txColumn != nil && (isBlankLike(txText) || txText.uppercased() == "N/A")
-            let txFreq = txDisable ? rxFreq : resolveTxFrequency(rxFreq: rxFreq, txText: txText, offsetText: offsetText)
+            // Keep absent or disabled TX receive-only. Never invent a repeater shift.
+            let tx: Double?
+            if mapping.txColumn != nil {
+                tx = parseFrequency(txText)
+            } else if let offset = parseSignedOffset(offsetText) {
+                tx = rxFreq + offset
+            } else {
+                tx = nil
+            }
+            let validTX = tx.flatMap { $0 >= 50 && ChannelPlan.isRadioFrequency($0) ? $0 : nil }
+            let txDisable = validTX == nil
+            let txFreq = validTX ?? rxFreq
 
             let sharedTone = parseTone(value(at: mapping.sharedToneColumn, in: cells))
-            let txTone = parseTone(value(at: mapping.txToneColumn, in: cells))
-            let rxTone = parseTone(value(at: mapping.rxToneColumn, in: cells))
-
-            let effectiveTxTone = txTone > 0 ? txTone : sharedTone
-            let effectiveRxTone = rxTone > 0 ? rxTone : (sharedTone > 0 ? sharedTone : txTone)
-            let mode = parseMode(value(at: mapping.modeColumn, in: cells))
-            let bandwidth = parseBandwidth(value(at: mapping.bandwidthColumn, in: cells))
+            let effectiveTxTone = mapping.txToneColumn.map { parseTone(value(at: $0, in: cells)) } ?? sharedTone
+            let effectiveRxTone = mapping.rxToneColumn.map { parseTone(value(at: $0, in: cells)) } ?? sharedTone
+            let modeText = value(at: mapping.modeColumn, in: cells)
+            let mode = parseMode(modeText)
+            let bandwidth = modeText.uppercased() == "NFM" ? .narrow : parseBandwidth(value(at: mapping.bandwidthColumn, in: cells))
             let name = parseDelimitedName(
                 explicitName: value(at: mapping.nameColumn, in: cells),
                 rowCells: cells,
@@ -536,9 +556,9 @@ enum AIChannelImporter {
             channels.append(Channel(
                 channelID: channels.count,
                 txMod: mode,
-                txFreq: txFreq.rounded3,
+                txFreq: txFreq,
                 rxMod: mode,
-                rxFreq: rxFreq.rounded3,
+                rxFreq: rxFreq,
                 txSubAudio: effectiveTxTone > 0 ? .frequency(effectiveTxTone) : nil,
                 rxSubAudio: effectiveRxTone > 0 ? .frequency(effectiveRxTone) : nil,
                 scan: true,
@@ -553,11 +573,13 @@ enum AIChannelImporter {
                 fixedBandwidth: false,
                 fixedTxPower: false,
                 mute: false,
-                name: String(name.prefix(10))
+                name: ProtocolEncoder.channelNameForWire(name)
             ))
         }
 
-        return channels.isEmpty ? nil : channels
+        // A recognized table with invalid rows must not be reinterpreted by the model.
+        guard !channels.isEmpty else { throw AIImportError.noChannelsFound }
+        return channels
     }
 
     private static func detectDelimitedHeader(in lines: [String]) -> DelimitedHeaderMapping? {
@@ -570,19 +592,19 @@ enum AIChannelImporter {
                 guard cells.count >= 2 else { continue }
                 let normalized = cells.map(normalizeHeaderLabel)
 
-                let rxColumn = indexMatching(in: normalized, keywords: ["rxfreq", "receivefreq", "rxfrequency", "outputfreq"])
-                    ?? indexMatching(in: normalized, keywords: ["rx"])
+                let rxColumn = indexMatching(in: normalized, keywords: ["rxfreq", "receivefreq", "rxfrequency", "receivefrequency", "outputfreq", "outputfrequency"])
+                    ?? indexMatching(in: normalized, keywords: ["rx", "receive", "output"])
                     ?? indexMatching(in: normalized, keywords: ["frequency", "freq"])
 
                 guard let rxColumn else { continue }
 
-                let txColumn = indexMatching(in: normalized, keywords: ["txfreq", "transmitfreq", "txfrequency", "inputfreq"])
-                    ?? indexMatching(in: normalized, keywords: ["tx", "transmit"])
+                let txColumn = indexMatching(in: normalized, keywords: ["txfreq", "transmitfreq", "txfrequency", "transmitfrequency", "inputfreq", "inputfrequency"])
+                    ?? indexMatching(in: normalized, keywords: ["tx", "transmit", "input"])
                 let offsetColumn = indexMatching(in: normalized, keywords: ["offset", "duplexoffset", "shift"])
                 let nameColumn = indexMatching(in: normalized, keywords: ["channelname", "chname", "name", "label", "alias"])
                     ?? indexMatching(in: normalized, keywords: ["channel", "ch", "memory"])
-                let txToneColumn = indexMatching(in: normalized, keywords: ["txtone", "pltx", "ctcsstx", "encodetone", "toneencode"])
-                let rxToneColumn = indexMatching(in: normalized, keywords: ["rxtone", "plrx", "ctcssrx", "decodetone", "tonedecode"])
+                let txToneColumn = indexMatching(in: normalized, keywords: ["txtone", "txpl", "txctcss", "pltx", "ctcsstx", "encodetone", "toneencode"])
+                let rxToneColumn = indexMatching(in: normalized, keywords: ["rxtone", "rxpl", "rxctcss", "plrx", "ctcssrx", "decodetone", "tonedecode"])
                 let sharedToneColumn = indexMatching(in: normalized, keywords: ["tone", "ctcss", "pl"])
                 let modeColumn = indexMatching(in: normalized, keywords: ["mode", "modulation"])
                 let bandwidthColumn = indexMatching(in: normalized, keywords: ["bandwidth", "band", "bw", "width"])
@@ -624,8 +646,16 @@ enum AIChannelImporter {
         var current = ""
         var inQuotes = false
 
-        for character in line {
+        var index = line.startIndex
+        while index < line.endIndex {
+            let character = line[index]
+            line.formIndex(after: &index)
             if character == "\"" {
+                if inQuotes, index < line.endIndex, line[index] == "\"" {
+                    current.append("\"")
+                    line.formIndex(after: &index)
+                    continue
+                }
                 inQuotes.toggle()
                 continue
             }
@@ -637,6 +667,7 @@ enum AIChannelImporter {
             }
         }
 
+        guard !inQuotes else { return [] }
         cells.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
         return cells
     }
@@ -649,7 +680,8 @@ enum AIChannelImporter {
 
     private static func indexMatching(in headers: [String], keywords: [String]) -> Int? {
         headers.firstIndex { header in
-            keywords.contains { header.contains($0) }
+            // "TX Tone" is neither "TX" frequency nor a shared "Tone".
+            keywords.contains { header == $0 || header == $0 + "mhz" || header == $0 + "hz" }
         }
     }
 
@@ -662,17 +694,7 @@ enum AIChannelImporter {
         let cleaned = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "MHz", with: "", options: .caseInsensitive)
-        return Double(cleaned)
-    }
-
-    private static func resolveTxFrequency(rxFreq: Double, txText: String, offsetText: String) -> Double {
-        if let txFreq = parseFrequency(txText), (50...1300).contains(txFreq), abs(txFreq - rxFreq) <= 26 {
-            return txFreq
-        }
-        if let offset = parseSignedOffset(offsetText) {
-            return (rxFreq + offset).rounded3
-        }
-        return inferTxFreq(fromRx: rxFreq)
+        return Double(cleaned.trimmingCharacters(in: .whitespaces))
     }
 
     private static func parseSignedOffset(_ text: String) -> Double? {
@@ -680,7 +702,7 @@ enum AIChannelImporter {
             .replacingOccurrences(of: "MHz", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: " ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.contains("+") || cleaned.contains("-") else { return nil }
+        guard cleaned.hasPrefix("+") || cleaned.hasPrefix("-") || Double(cleaned) == 0 else { return nil }
         return Double(cleaned)
     }
 
@@ -705,7 +727,7 @@ enum AIChannelImporter {
 
     private static func parseDelimitedName(explicitName: String, rowCells: [String], excluding excludedIndexes: [Int]) -> String {
         let trimmedExplicit = explicitName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedExplicit.isEmpty, !isNumericish(trimmedExplicit) {
+        if !trimmedExplicit.isEmpty {
             return trimmedExplicit
         }
 
@@ -724,11 +746,6 @@ enum AIChannelImporter {
     private static func isNumericish(_ text: String) -> Bool {
         let normalized = text.replacingOccurrences(of: #"[\s,]+"#, with: "", options: .regularExpression)
         return Double(normalized) != nil
-    }
-
-    private static func isBlankLike(_ text: String) -> Bool {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return normalized.isEmpty || normalized == "N/A" || normalized == "NA" || normalized == "-"
     }
 
     private static func extractICS205Name(from rawSegment: String, fallbackChannelNumber: Int) -> String {
@@ -750,7 +767,8 @@ enum AIChannelImporter {
         if normalized == "CSQ" || normalized == "N/A" {
             return 0
         }
-        return Double(trimmed) ?? 0
+        guard let tone = Double(trimmed), (60...260).contains(tone) else { return 0 }
+        return tone
     }
 
     private static func capture(_ index: Int, in line: String, using match: NSTextCheckingResult) -> String {
@@ -776,10 +794,15 @@ enum AIChannelImporter {
             }
 
             do {
+                #if compiler(>=6.4)
+                let options = GenerationOptions(samplingMode: .greedy)
+                #else
+                let options = GenerationOptions(sampling: .greedy)
+                #endif
                 return try await session.respond(
                     to: promptBuilder(text),
                     generating: T.self,
-                    options: GenerationOptions(sampling: .greedy)
+                    options: options
                 )
             } catch {
                 lastError = error

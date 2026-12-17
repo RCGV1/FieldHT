@@ -8,4 +8,5 @@ struct SatFrequencyOption: Identifiable, Hashable {
     let rxCTCSSHz: Double?
     let txCTCSSHz: Double?
     let isCustom: Bool
+    var displayTitle: String? = nil
 }

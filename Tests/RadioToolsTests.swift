@@ -12,6 +12,8 @@ enum RadioToolsTests {
         try testFirmwareProtocol()
         try await testBackupCaptureAndRestore()
         try await testBackupFailures()
+        try await testOlderBackupAndVFOEvidence()
+        try testCustomLocationAndReverseFrequency()
         print("RadioToolsTests passed: FM/pairing codecs, Audio Relay bit preservation, Doppler retuning policy, band parsing/validation, firmware framing, and backup/restore integrity")
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-firmware",
            let productID = Int(CommandLine.arguments[2]) {
@@ -235,6 +237,73 @@ enum RadioToolsTests {
         try expect(cancelled.region == 1 && cancelled.ended == 1, "Cancelled capture must still restore the original group")
     }
 
+    static func testOlderBackupAndVFOEvidence() async throws {
+        let source = try FakeRadio(advertisesVFO: false)
+        source.startupText = Data([0x00, 0x33, 0xCC, 0xFF]) + Data("UV-PRO".utf8)
+        source.beacon = Data(source.beacon.prefix(50))
+        var channel = try fixtureChannel(0)
+        channel.txSubAudio = .dcs(DCS(n: 754))
+        channel.reverseFrequency = true
+        source.channels[1]?[0] = channel
+        let backup = try await RadioBackupService.capture(from: source) { _, _ in }
+        try expect(backup.vfoChannels.map(\.channelID) == [251, 252], "A false VFO flag must not hide verified slots")
+        try expect(backup.startupTextRecord == source.startupText, "Capture must keep the exact color and text record")
+        let target = try FakeRadio()
+        target.beacon = source.beacon + Data([0xAB, 0xCD])
+        try await RadioBackupService.restore(try RadioBackup.decode(backup.encoded()), to: target) { _, _ in }
+        try expect(target.startupText == source.startupText, "Restore must verify color and text")
+        try expect(target.beacon.suffix(2) == Data([0xAB, 0xCD]), "A shorter backup must preserve the radio's beacon extension")
+        try expect(target.channels[1]?[0] == channel, "Restore must preserve decimal DCS and Reverse Frequency")
+
+        var json = try JSONSerialization.jsonObject(with: backup.encoded()) as! [String: Any]
+        json["version"] = 1
+        json.removeValue(forKey: "startupTextRecord")
+        json.removeValue(forKey: "activeRegion")
+        let legacy = try RadioBackup.decode(JSONSerialization.data(withJSONObject: json))
+        try expect(legacy.startupTextRecord == nil && legacy.activeRegion == nil, "Version 1 remains readable")
+
+        var banks = json["regions"] as! [[String: Any]]
+        var slots = banks[1]["channels"] as! [[String: Any]]
+        slots[0]["reverseFrequency"] = false
+        slots[1].removeValue(forKey: "reverseFrequency")
+        banks[1]["channels"] = slots
+        json["regions"] = banks
+        let mixed = try RadioBackup.decode(JSONSerialization.data(withJSONObject: json))
+        target.channels[1]?[0]?.reverseFrequency = true
+        target.channels[1]?[1]?.reverseFrequency = true
+        for _ in 0..<2 {
+            try await RadioBackupService.restore(mixed, to: target) { _, _ in }
+            try expect(target.channels[1]?[0]?.reverseFrequency == false, "An explicit false from a backup must be restored")
+            try expect(target.channels[1]?[1]?.reverseFrequency == true, "An omitted value must preserve its own slot")
+            try expect(target.channels[1]?.count == 4, "Restoring a mixed backup must preserve the slot count")
+        }
+    }
+
+    static func testCustomLocationAndReverseFrequency() throws {
+        var settings = Settings.empty()
+        settings.rawExtensionData = Data(repeating: 0, count: 6)
+        let original = ProtocolEncoder.encodeSettings(settings)
+        let location = RadioCustomLocation(latitude: -37.5, longitude: -122.5)
+        RadioCustomLocation.apply(location, to: &settings)
+        let encoded = ProtocolEncoder.encodeSettings(settings)
+        try expect(encoded.count == 22 && (original[15] ^ encoded[15]) == 4, "Only the custom location flag in the settings prefix should change")
+        try expect(Array(encoded.suffix(6)) == [0xEE, 0xD5, 0x78, 0xC7, 0xEC, 0x88], "Coordinates must be signed 24-bit big-endian")
+        var readback = try ProtocolDecoder.decodeSettings(encoded)
+        try expect(readback.useCustomLocation && RadioCustomLocation(settings: readback) == location, "Readback must decode negative coordinates")
+        RadioCustomLocation.apply(nil, to: &readback)
+        try expect(!readback.useCustomLocation && readback.rawExtensionData == settings.rawExtensionData, "Disabling must keep dormant coordinates")
+        try expect(RadioCustomLocation(latitude: 91, longitude: 0) == nil, "Coordinates outside the valid range must be rejected")
+
+        var raw = ProtocolEncoder.encodeChannel(try fixtureChannel(0))
+        raw[14] |= 0x0A
+        let channel = try ProtocolDecoder.decodeChannel(raw)
+        try expect(channel.reverseFrequency == true, "Decode v147 byte 14 mask 02")
+        var edited = channel
+        edited.name = "RENAME"
+        let patched = try ProtocolEncoder.patchChannelPayload(raw, from: channel, to: edited)
+        try expect(raw[14] == patched[14], "Renaming must preserve Reverse Frequency and adjacent opaque bits")
+    }
+
     static func fixtureChannel(_ slot: Int) throws -> Channel {
         var channel = try ProtocolDecoder.decodeChannel(Data(repeating: 0, count: 25))
         channel.channelID = slot
@@ -261,15 +330,16 @@ private final class FakeRadio: RadioBackupTransport {
     var cancelRead = false
     var rejectFrequencies = false
     var beacon = ProtocolEncoder.encodeBeaconSettings(.empty())
+    var startupText: Data?
     var path = "WIDE1-1"
     var buttons = PFConfig(pf: [PF(buttonID: 1, action: .short, effect: PFEffectType(rawValue: 12))])
     var channels: [Int: [Int: Channel]] = [:]
 
-    init(productID: Int = 259) throws {
+    init(productID: Int = 259, advertisesVFO: Bool = true) throws {
         deviceInfo = DeviceInfo(vendorID: 1, productID: productID, hardwareVersion: 1, firmwareVersion: 147,
             supportsRadio: true, supportsMediumPower: false, fixedLocationSpeakerVolume: false,
             supportsSoftwarePowerControl: true, hasSpeaker: true, hasHandMicrophoneSpeaker: true,
-            regionCount: 2, supportsNOAA: true, supportsGMRS: false, supportsVFO: true, supportsDMR: false,
+            regionCount: 2, supportsNOAA: true, supportsGMRS: false, supportsVFO: advertisesVFO, supportsDMR: false,
             channelCount: 2, frequencyRangeCount: 0, supportsSmartBeacon: true)
         for region in 0..<2 {
             for slot in [0, 1, 251, 252] { channels[region, default: [:]][slot] = try RadioToolsTests.fixtureChannel(slot) }
@@ -301,6 +371,8 @@ private final class FakeRadio: RadioBackupTransport {
     func writeBackupSettings(_ data: Data) async throws { writtenSettings = data; settingsWriteRegion = region }
     func readBackupBeacon() async throws -> Data? { beacon }
     func writeBackupBeacon(_ data: Data) async throws { beacon = data }
+    func readBackupStartupText() async throws -> Data? { startupText }
+    func writeBackupStartupText(_ data: Data) async throws { startupText = data }
     func readBackupPath() async throws -> String? { path }
     func writeBackupPath(_ path: String) async throws { self.path = path }
     func readBackupButtons() async throws -> PFConfig? { buttons }

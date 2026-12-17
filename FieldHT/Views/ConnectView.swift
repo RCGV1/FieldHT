@@ -1,19 +1,46 @@
 import SwiftUI
 import CoreBluetooth
 
+/// A display identifier derived from the iPhone's CoreBluetooth peer ID.
+struct LocalRadioID {
+    let code: String
+    let tint: Color
+
+    init(_ id: UUID, among peers: [UUID]) {
+        let digits = id.uuidString.filter { $0 != "-" }
+        let others = peers.filter { $0 != id }.map { $0.uuidString.filter { $0 != "-" } }
+        var length = 6
+        while length < digits.count && others.contains(where: { $0.prefix(length) == digits.prefix(length) }) {
+            length += 2
+        }
+        code = String(digits.prefix(length))
+        let colors: [Color] = [.indigo, .teal, .blue, .pink, .purple, .orange]
+        // Fold all bytes deterministically. Color may repeat, so always show the code.
+        let index = withUnsafeBytes(of: id.uuid) { $0.reduce(UInt8(0), ^) }
+        tint = colors[Int(index) % colors.count]
+    }
+
+    var label: some View {
+        Text("Local ID \(code)")
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(Color.primary)
+            .accessibilityLabel("Local ID \(code.map(String.init).joined(separator: " "))")
+    }
+}
+
 struct ConnectView: View {
     @EnvironmentObject var radioManager: RadioManager
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .title3) private var radioIconSize: CGFloat = 28
     @StateObject private var scanner = BLEScanner()
     @State private var selectedDevice: DiscoveredDevice?
-    @State private var hasStartedInitialScan = false
+    @State private var scanState: ScanState = .idle
+    @State private var confirmForget = false
 
-    private let accentOrange = Color(red: 0.96, green: 0.48, blue: 0.19)
-    private let accentBlue = Color(red: 0.28, green: 0.63, blue: 0.95)
-    private let pageBackgroundTop = Color(uiColor: .systemGroupedBackground)
-    private let pageBackgroundBottom = Color(uiColor: .secondarySystemGroupedBackground)
-    private let cardFill = Color(uiColor: .secondarySystemGroupedBackground)
-    private let cardStroke = Color.white.opacity(0.08)
+    private enum ScanState {
+        case idle, requested, stopped
+    }
 
     private var isBusy: Bool {
         radioManager.isConnecting || radioManager.isAutoReconnecting || radioManager.isDisconnecting
@@ -24,572 +51,391 @@ struct ConnectView: View {
         return scanner.knownDevice(for: uuid)
     }
 
-    private var hasSavedRadio: Bool {
-        radioManager.lastPairedDeviceUUID != nil
-    }
-
-    private var savedRadioName: String {
-        savedDevice?.name ?? "Saved radio"
-    }
-
-    private var connectedDeviceName: String {
-        if let selectedDevice {
-            return selectedDevice.name
-        }
-        if let savedDevice {
-            return savedDevice.name
-        }
-        if hasSavedRadio {
-            return savedRadioName
-        }
-        return "Your radio"
-    }
+    private var hasSavedRadio: Bool { radioManager.lastPairedDeviceUUID != nil }
+    private var savedRadioName: String { savedDevice?.name ?? "Saved radio" }
+    private var canScan: Bool { scanner.bluetoothState == .poweredOn }
 
     private var nearbyDevices: [DiscoveredDevice] {
-        scanner.discoveredDevices
+        scanner.discoveredDevices.filter { $0.id != radioManager.lastPairedDeviceUUID }
     }
 
-    private var heroEyebrow: String {
-        if radioManager.isConnected {
-            return "Connected Radio"
-        }
-        if hasSavedRadio {
-            return "Saved Radio"
-        }
-        return "Radio"
-    }
-
-    private var heroTitle: String {
-        if radioManager.isConnected {
-            return connectedDeviceName
-        }
-        if radioManager.isAutoReconnecting {
-            return "Reconnecting to \(connectedDeviceName)"
-        }
-        if radioManager.isConnecting {
-            return selectedDevice?.name ?? "Connecting"
-        }
-        if let savedDevice {
-            return savedDevice.name
-        }
-        if hasSavedRadio {
-            return savedRadioName
-        }
-        return "Connect your radio"
-    }
-
-    private var heroSubtitle: String {
-        if radioManager.isConnected {
-            return "You are ready to control the radio. Disconnect here if you want to switch devices."
-        }
-        if radioManager.isAutoReconnecting {
-            return "Trying your last radio again."
-        }
-        if radioManager.isConnecting {
-            return "Opening the Bluetooth link."
-        }
-        if radioManager.isRadioReconnectPaused {
-            return "Connection attempts are paused. Reconnect when the radio is nearby, or choose another radio."
-        }
-        if hasSavedRadio {
-            return "Reconnect in one tap, forget this radio, or scan for a different one nearby."
-        }
-        return "Scan nearby radios, then put your radio into pairing and tap it to connect."
-    }
-
-    private var heroSymbol: String {
-        if radioManager.isConnected {
-            return "checkmark.circle.fill"
-        }
-        if isBusy {
-            return "dot.radiowaves.left.and.right"
-        }
-        return "antenna.radiowaves.left.and.right"
-    }
-
-    private var heroTint: Color {
-        if radioManager.isConnected {
-            return Color.green
-        }
-        if scanner.bluetoothState == .poweredOn {
-            return accentOrange
-        }
-        return Color.orange
-    }
-
-    private var busyActionTitle: String {
-        if radioManager.isDisconnecting { return "Disconnecting..." }
-        if radioManager.isAutoReconnecting {
-            return "Reconnecting: attempt \(radioManager.reconnectAttempt + 1) of \(ConnectionUXPolicy.maximumAutomaticRadioAttempts)"
-        }
-        if radioManager.isConnecting {
-            return "Connecting..."
-        }
-        return "Scanning..."
-    }
-
-    private var canScan: Bool {
-        scanner.bluetoothState == .poweredOn
+    private var radioIDs: [UUID] {
+        nearbyDevices.map(\.id) + [radioManager.lastPairedDeviceUUID].compactMap { $0 }
     }
 
     private var shouldShowPairingInstructions: Bool {
-        !radioManager.isConnected && (!hasSavedRadio || scanner.isScanning) && nearbyDevices.isEmpty && canScan
+        canScan && !isBusy && !radioManager.isConnected && nearbyDevices.isEmpty
     }
 
-    private var bluetoothStatusTitle: String {
-        switch scanner.bluetoothState {
-        case .poweredOff:
-            return "Bluetooth is off"
-        case .unauthorized:
-            return "Bluetooth permission is needed"
-        case .unsupported:
-            return "Bluetooth is unavailable"
-        case .resetting, .unknown:
-            return "Preparing Bluetooth"
-        case .poweredOn:
-            return "Bluetooth is ready"
-        @unknown default:
-            return "Bluetooth is unavailable"
-        }
-    }
-
-    private var bluetoothStatusDetail: String {
-        switch scanner.bluetoothState {
-        case .poweredOff:
-            return "Turn on Bluetooth to scan for a different radio."
-        case .unauthorized:
-            return "Allow Bluetooth access for FieldHT in Settings."
-        case .unsupported:
-            return "This device cannot scan for Bluetooth radios."
-        case .resetting, .unknown:
-            return "This usually takes a moment."
-        case .poweredOn:
-            return ""
-        @unknown default:
-            return "Bluetooth is not ready yet."
-        }
+    private var connectionError: String? {
+        guard canScan, !isBusy, !radioManager.isConnected,
+              let error = radioManager.connectionError, !error.isEmpty else { return nil }
+        return error
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                heroCard
-
-                if !radioManager.isConnected,
-                   !isBusy,
-                   let error = radioManager.connectionError,
-                   !error.isEmpty {
-                    errorCard(error)
-                }
-
-                if !radioManager.isConnected {
-                    nearbyRadiosCard
-                }
+        Group {
+            if !hasSavedRadio, !isBusy, !radioManager.isConnected,
+               !canScan || nearbyDevices.isEmpty {
+                discovery
+                    .controlSize(.large)
+            } else {
+                radioList
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 28)
         }
-        .background(backgroundView.ignoresSafeArea())
         .navigationTitle("Connect")
-        .navigationBarTitleDisplayMode(.large)
-        .refreshable {
-            guard !radioManager.isConnected, !radioManager.isDisconnecting else { return }
-            rescan()
-        }
-        .task {
-            updateScanningState()
-        }
-        .onChange(of: scanner.bluetoothState) {
-            updateScanningState()
-        }
-        .onChange(of: radioManager.isConnected) {
-            if radioManager.isConnected,
-               selectedDevice == nil,
-               let savedDevice {
-                selectedDevice = savedDevice
-            }
-            updateScanningState()
-        }
+        .task { updateScanningState() }
+        .onChange(of: scanner.bluetoothState) { updateScanningState() }
+        .onChange(of: radioManager.isConnected) { updateScanningState() }
         .onChange(of: radioManager.isConnecting) { updateScanningState() }
-        .onChange(of: radioManager.isAutoReconnecting) {
-            if radioManager.isAutoReconnecting { selectedDevice = savedDevice }
+        .onChange(of: radioManager.isAutoReconnecting) { updateScanningState() }
+        .onChange(of: radioManager.isDisconnecting) { updateScanningState() }
+        .onDisappear { stopScan() }
+        .confirmationDialog("Forget Saved Radio?", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("Forget Radio", role: .destructive, action: forgetSavedRadio)
+        } message: {
+            Text("FieldHT will remove \(savedRadioName) from its saved connection.")
         }
-        .onDisappear {
-            scanner.stopScanning()
-        }
-        .animation(.snappy(duration: 0.25), value: radioManager.isConnected)
-        .animation(.snappy(duration: 0.25), value: scanner.isScanning)
     }
 
-    private var backgroundView: some View {
-        LinearGradient(
-            colors: [pageBackgroundTop, pageBackgroundBottom],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+    // MARK: - First connection
+
+    @ViewBuilder
+    private var discovery: some View {
+        if !canScan {
+            let message = bluetoothMessage
+            ContentUnavailableView {
+                Label(message.title, systemImage: message.symbol)
+            } description: {
+                Text(message.detail)
+            } actions: {
+                bluetoothAction
+            }
+        } else if let connectionError {
+            ContentUnavailableView {
+                Label("Couldn’t Connect", systemImage: "exclamationmark.circle")
+            } description: {
+                Text(connectionError)
+            } actions: {
+                Button("Scan Again", action: rescan)
+                    .buttonStyle(.borderedProminent)
+            }
+        } else {
+            ContentUnavailableView {
+                Label {
+                    Text(discoveryTitle)
+                } icon: {
+                    if scanner.isScanning {
+                        ProgressView().controlSize(.large)
+                    } else {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                    }
+                }
+            } description: {
+                if shouldShowPairingInstructions { pairingInstructions }
+            } actions: {
+                if scanner.isScanning {
+                    Button("Stop Scan", action: stopScan)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("radio.stopScan")
+                } else {
+                    Button(scanActionTitle, action: rescan)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    private var pairingInstructions: some View {
+        Text("On your radio, open **Main Menu** and turn on **Pairing**. Keep the radio nearby.")
+    }
+
+    private var discoveryTitle: String {
+        if scanner.isScanning { return "Looking for Radios" }
+        if scanState == .requested { return hasSavedRadio ? "No Other Radios Found" : "No Radios Found" }
+        return "Pair a Radio"
+    }
+
+    private var scanActionTitle: String {
+        scanState == .idle ? "Scan for Radios" : "Scan Again"
     }
 
     @ViewBuilder
-    private var heroCard: some View {
-        let content = card {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .top, spacing: 14) {
-                    ZStack {
-                        Circle()
-                            .fill(heroTint.opacity(0.14))
-                            .frame(width: 52, height: 52)
+    private var bluetoothAction: some View {
+        switch scanner.bluetoothState {
+        case .unauthorized:
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+            .buttonStyle(.borderedProminent)
+        case .unknown, .resetting:
+            if !isBusy { ProgressView() }
+        default:
+            EmptyView()
+        }
+    }
 
-                        Image(systemName: heroSymbol)
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(heroTint)
+    private var bluetoothMessage: (title: String, detail: String, symbol: String) {
+        switch scanner.bluetoothState {
+        case .poweredOff:
+            return ("Bluetooth Is Off", "Turn on Bluetooth in Settings to connect to your radio.", "antenna.radiowaves.left.and.right.slash")
+        case .unauthorized:
+            return ("Allow Bluetooth Access", "FieldHT uses Bluetooth to find and connect to your radio. Allow access in Settings.", "lock.circle")
+        case .unsupported:
+            return ("Bluetooth Unavailable", "Connecting to a radio requires a device that supports Bluetooth Low Energy.", "antenna.radiowaves.left.and.right.slash")
+        case .resetting, .unknown, .poweredOn:
+            return ("Preparing Bluetooth", "This usually takes a moment.", "antenna.radiowaves.left.and.right")
+        @unknown default:
+            return ("Bluetooth Unavailable", "Try again when Bluetooth is ready.", "antenna.radiowaves.left.and.right.slash")
+        }
+    }
+
+    // MARK: - Saved and nearby radios
+
+    private var canChooseAnotherRadio: Bool {
+        canScan && !radioManager.isConnected && !radioManager.isDisconnecting &&
+        (isBusy || (hasSavedRadio && scanState != .requested && !scanner.isScanning))
+    }
+
+    private var radioList: some View {
+        List {
+            if hasSavedRadio || isBusy || radioManager.isConnected {
+                Section {
+                    radioSummary
+                    if isBusy, !radioManager.isDisconnecting {
+                        Button("Cancel Connection", role: .cancel, action: cancelConnection)
+                            .accessibilityIdentifier("radio.cancelConnection")
+                    } else if radioManager.isConnected, !isBusy {
+                        Button("Disconnect", role: .destructive) {
+                            radioManager.disconnect()
+                            selectedDevice = nil
+                        }
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(heroEyebrow)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .textCase(.uppercase)
-
-                        Text(heroTitle)
-                            .font(.title2.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Text(heroSubtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    if canChooseAnotherRadio {
+                        Button("Choose Another Radio", action: rescan)
                     }
-
-                    Spacer(minLength: 0)
+                } footer: {
+                    if let connectionError { Text(connectionError) }
                 }
+            }
 
-                if radioManager.isConnected {
-                    Button(role: .destructive) {
-                        radioManager.disconnect()
-                        selectedDevice = nil
-                    } label: {
-                        Label("Disconnect", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isBusy)
-                } else if isBusy {
-                    ProgressView(busyActionTitle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if !radioManager.isDisconnecting {
-                        Button("Cancel Connection", role: .cancel) {
-                            hasStartedInitialScan = true
-                            scanner.stopScanning()
-                            radioManager.cancelRadioConnection()
+            if !radioManager.isConnected, !radioManager.isDisconnecting {
+                if !canScan {
+                    Section {
+                        let message = bluetoothMessage
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(message.title, systemImage: message.symbol)
+                                .font(.headline)
+                            Text(message.detail)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("radio.cancelConnection")
-                        scanButton(title: "Choose Another Radio")
+                        .accessibilityElement(children: .combine)
+                        bluetoothAction
                     }
-                } else if hasSavedRadio {
-                    ViewThatFits {
-                        HStack(spacing: 10) {
-                            reconnectButton
-                            scanButton(title: "Find Another Radio")
-                        }
-
-                        VStack(spacing: 10) {
-                            reconnectButton
-                            scanButton(title: "Find Another Radio")
-                        }
-                    }
-                } else {
-                    scanButton(title: "Scan Nearby Radios")
+                } else if !canChooseAnotherRadio {
+                    nearbySection
                 }
+            }
 
+            Section {
                 if hasSavedRadio {
                     Toggle("Reconnect Automatically", isOn: $radioManager.autoReconnectEnabled)
                         .disabled(radioManager.isDisconnecting)
-                    Text("Automatic attempts stop after three failures. Cancel pauses this session without forgetting the radio.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if !radioManager.isConnected {
-                        Button("Forget Saved Radio", role: .destructive, action: forgetSavedRadio)
-                            .buttonStyle(.borderless)
-                            .disabled(radioManager.isDisconnecting)
+                    if !radioManager.isConnected, !isBusy {
+                        Button("Forget Saved Radio", role: .destructive) { confirmForget = true }
                     }
-                }
-
-                if shouldShowPairingInstructions {
-                    Text(pairingInstructionText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-
-        content
-    }
-
-    private var nearbyRadiosCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Nearby Radios")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.primary)
-
-                        Text("Choose a radio to connect.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 12)
-                    if scanner.isScanning {
-                        Button("Stop Scan") { scanner.stopScanning() }
-                            .accessibilityIdentifier("radio.stopScan")
-                    } else {
-                        Button("Scan", action: rescan)
-                            .disabled(!canScan || radioManager.isDisconnecting)
-                    }
-                }
-
-                if !canScan {
-                    nearbyMessageRow(
-                        symbol: "bolt.horizontal.circle",
-                        tint: Color.orange,
-                        title: bluetoothStatusTitle,
-                        detail: bluetoothStatusDetail
-                    )
-                    if scanner.bluetoothState == .unauthorized {
-                        Button("Open Settings", systemImage: "gear") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                } else if nearbyDevices.isEmpty {
-                    nearbyEmptyState
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(nearbyDevices.enumerated()), id: \.element.id) { index, device in
-                            if index > 0 {
-                                Divider()
-                                    .padding(.leading, 54)
-                            }
-
-                            nearbyRadioRow(device)
-                        }
-                    }
-                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-            }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            if !isBusy { rescan() }
         }
     }
 
-    private var nearbyEmptyState: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private var radioSummary: some View {
+        let id = selectedRadio?.id ?? radioManager.lastPairedDeviceUUID
+        let identity = id.map { LocalRadioID($0, among: radioIDs) }
+        return VStack(alignment: .leading, spacing: 16) {
+            radioFaceplate(identity: identity)
+            if !isBusy, !radioManager.isConnected, canScan {
+                Button("Reconnect", action: reconnectSavedRadio)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func radioFaceplate(identity: LocalRadioID?) -> some View {
+        let tint = identity?.tint ?? Color.accentColor
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 16))
+        return layout {
+            Image("UVProOutline")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 48, height: 48)
+                .foregroundStyle(tint)
+                .frame(width: 68, height: 72)
+                .background(tint.opacity(0.12).gradient, in: RoundedRectangle(cornerRadius: 15))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 15)
+                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(selectedRadio?.name ?? (hasSavedRadio ? savedRadioName : "Radio"))
+                    .font(.title3.weight(.semibold))
+                identity?.label
+                HStack(spacing: 6) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                    } else if radioManager.isConnected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                    }
+                    Text(connectionStatus)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var selectedRadio: DiscoveredDevice? {
+        if let selectedDevice,
+           selectedDevice.id == radioManager.lastPairedDeviceUUID ||
+           (radioManager.isConnecting && !radioManager.isAutoReconnecting) {
+            return selectedDevice
+        }
+        return nil
+    }
+
+    private var connectionStatus: String {
+        if radioManager.isDisconnecting { return "Disconnecting…" }
+        if radioManager.isAutoReconnecting {
+            return "Reconnecting · \(radioManager.reconnectAttempt + 1) of \(ConnectionUXPolicy.maximumAutomaticRadioAttempts)"
+        }
+        if radioManager.isConnecting { return "Connecting…" }
+        if radioManager.isConnected { return "Connected" }
+        if connectionError != nil { return "Couldn’t connect" }
+        if radioManager.isRadioReconnectPaused && radioManager.autoReconnectEnabled { return "Reconnect paused" }
+        return "Not connected"
+    }
+
+    private var nearbySection: some View {
+        Section {
+            if let connectionError, !hasSavedRadio {
+                Text(connectionError).foregroundStyle(.secondary)
+            }
+            let ids = radioIDs
+            ForEach(nearbyDevices) { device in
+                let identity = ids.count > 1 ? LocalRadioID(device.id, among: ids) : nil
+                Button {
+                    connectToDevice(device)
+                } label: {
+                    HStack(spacing: 12) {
+                        radioIcon(tint: identity?.tint ?? Color.accentColor)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(device.name)
+                                .font(.headline)
+                                .foregroundStyle(Color.primary)
+                            identity?.label
+                            Text(signalLabel(for: device.rssi))
+                                .font(.subheadline)
+                                .foregroundStyle(Color.secondary)
+                            if dynamicTypeSize.isAccessibilitySize { Text("Connect") }
+                        }
+                        Spacer(minLength: 0)
+                        if !dynamicTypeSize.isAccessibilitySize { Text("Connect") }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityHint("Connects to this radio")
+            }
             if scanner.isScanning {
-                HStack(spacing: 10) {
+                HStack {
                     ProgressView()
-                        .controlSize(.small)
-                    Text("Looking for radios nearby...")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                    Text("Looking for radios…").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Stop", action: stopScan)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Stop Scan")
+                        .accessibilityIdentifier("radio.stopScan")
                 }
             } else {
-                Text("No radios found yet")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-            }
-
-            if shouldShowPairingInstructions {
-                Text(pairingInstructionText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Text(scanner.isScanning ? "Scanning for up to 15 seconds. You can stop at any time." : "Tap Scan to refresh nearby radios. Your saved radio does not need to be forgotten first.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func nearbyRadioRow(_ device: DiscoveredDevice) -> some View {
-        Button {
-            selectedDevice = device
-            connectToDevice(device)
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(accentBlue.opacity(0.14))
-                        .frame(width: 40, height: 40)
-
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(accentBlue)
+                if scanState == .requested, nearbyDevices.isEmpty {
+                    Text(discoveryTitle).foregroundStyle(.secondary)
                 }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(device.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    Text(deviceSubtitle(for: device))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 8)
-
-                if selectedDevice?.id == device.id && isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.bold))
-                        .foregroundStyle(.tertiary)
-                }
+                Button(scanActionTitle, systemImage: "magnifyingglass", action: rescan)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-        .disabled(radioManager.isDisconnecting || radioManager.isConnected)
-    }
-
-    private func nearbyMessageRow(symbol: String, tint: Color, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(width: 22)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-
-                Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func errorCard(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.orange)
-                .padding(.top, 1)
-
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.orange.opacity(0.20), lineWidth: 1)
+        } header: {
+            Text("Nearby Radios")
+        } footer: {
+            if shouldShowPairingInstructions { pairingInstructions }
         }
     }
 
-    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardFill, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(cardStroke, lineWidth: 1)
-            }
-    }
-
-    private func scanButton(title: String) -> some View {
-        Button {
-            rescan()
-        } label: {
-            Label(title, systemImage: "magnifyingglass")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .tint(.primary)
-        .disabled(!canScan || radioManager.isDisconnecting)
-    }
-
-    private var reconnectButton: some View {
-        Button {
-            reconnectSavedRadio()
-        } label: {
-            Label("Reconnect", systemImage: "arrow.clockwise")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(accentOrange)
-        .disabled(isBusy)
-    }
-
-    private func deviceSubtitle(for device: DiscoveredDevice) -> String {
-        let signal = signalLabel(for: device.rssi)
-        if device.isPaired {
-            return "Saved radio • \(signal)"
-        }
-        return signal
+    private func radioIcon(tint: Color) -> some View {
+        Image("UVProOutline")
+            .resizable()
+            .scaledToFit()
+            .frame(width: min(radioIconSize, 38), height: min(radioIconSize, 38))
+            .foregroundStyle(tint)
+            .accessibilityHidden(true)
     }
 
     private func signalLabel(for rssi: Int) -> String {
         if rssi >= -65 { return "Strong signal" }
-        if rssi >= -78 { return "Nearby" }
-        return "Farther away"
+        if rssi >= -78 { return "Fair signal" }
+        return "Weak signal"
     }
 
-    private var pairingInstructionText: String {
-        if !canScan {
-            return "Turn on Bluetooth, then on the radio open Main Menu and toggle Pairing."
-        }
-        return "On the radio, open Main Menu and toggle Pairing."
-    }
+    // MARK: - Actions
 
     private func rescan() {
         guard canScan, !radioManager.isConnected, !radioManager.isDisconnecting else { return }
-        hasStartedInitialScan = true
         radioManager.cancelRadioConnection()
         scanner.stopScanning()
+        scanState = .requested
         scanner.startScanning()
     }
 
-    private func updateScanningState() {
-        if !radioManager.isConnected,
-           !radioManager.isConnecting,
-           !hasSavedRadio,
-           !hasStartedInitialScan,
-           !radioManager.isRadioReconnectPaused,
-           canScan,
-           !scanner.isScanning {
-            hasStartedInitialScan = true
-            scanner.startScanning()
-        }
+    private func stopScan() {
+        guard scanner.isScanning else { return }
+        scanState = .stopped
+        scanner.stopScanning()
+    }
 
-        if (radioManager.isConnected || radioManager.isConnecting), scanner.isScanning {
-            scanner.stopScanning()
+    private func updateScanningState() {
+        if radioManager.isConnected || isBusy || !canScan {
+            if scanner.isScanning { scanner.stopScanning() }
+            scanState = .idle
+        } else if !hasSavedRadio, scanState == .idle,
+                  !radioManager.isRadioReconnectPaused, !scanner.isScanning {
+            scanState = .requested
+            scanner.startScanning()
         }
     }
 
+    private func cancelConnection() {
+        stopScan()
+        radioManager.cancelRadioConnection()
+    }
+
     private func connectToDevice(_ device: DiscoveredDevice) {
-        hasStartedInitialScan = true
-        scanner.stopScanning()
+        stopScan()
         radioManager.cancelRadioConnection()
         selectedDevice = device
         radioManager.connect(to: device.id)
@@ -597,22 +443,17 @@ struct ConnectView: View {
 
     private func reconnectSavedRadio() {
         guard let savedUUID = radioManager.lastPairedDeviceUUID else { return }
-        hasStartedInitialScan = true
-        scanner.stopScanning()
+        stopScan()
         selectedDevice = savedDevice
         radioManager.connect(to: savedUUID)
     }
 
     private func forgetSavedRadio() {
-        let savedUUID = radioManager.lastPairedDeviceUUID
-        hasStartedInitialScan = true
-        scanner.stopScanning()
+        stopScan()
         radioManager.forgetLastPairedRadio()
         scanner.clearLastPairedDevice()
-
-        if selectedDevice?.id == savedUUID {
-            selectedDevice = nil
-        }
+        selectedDevice = nil
+        scanState = .idle
     }
 }
 

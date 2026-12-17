@@ -1,5 +1,4 @@
 import Foundation
-import CoreLocation
 
 enum Doppler {
     static let speedOfLightMetersPerSecond = 299_792_458.0
@@ -21,53 +20,15 @@ enum Doppler {
         return Correction(rangeRateMetersPerSecond: rangeRateMetersPerSecond, rxCorrectedHz: rx, txCorrectedHz: tx)
     }
 
+    // With three consecutive samples, the centered difference estimates the
+    // rate at the second sample, the one displayed by live tracking.
     static func estimateRangeRateMetersPerSecond(
-        observer: CLLocation,
         positions: [OfflineSatPosition]
     ) -> Double? {
-        guard positions.count >= 2 else { return nil }
-
-        // Use the first two samples (1 second apart in output).
-        let a = positions[0]
-        let b = positions[1]
-
-        let t0 = Double(a.timestamp)
-        let t1 = Double(b.timestamp)
-        let dt = t1 - t0
-        guard dt > 0 else { return nil }
-
-        let r0 = slantRangeMeters(observer: observer, sat: a)
-        let r1 = slantRangeMeters(observer: observer, sat: b)
-        return (r1 - r0) / dt
-    }
-
-    static func slantRangeMeters(observer: CLLocation, sat: OfflineSatPosition) -> Double {
-        let obs = ecefMeters(latDeg: observer.coordinate.latitude, lonDeg: observer.coordinate.longitude, altMeters: observer.altitude)
-        let satEcef = ecefMeters(latDeg: sat.latDeg, lonDeg: sat.lonDeg, altMeters: sat.altKm * 1000.0)
-        let dx = satEcef.x - obs.x
-        let dy = satEcef.y - obs.y
-        let dz = satEcef.z - obs.z
-        return (dx * dx + dy * dy + dz * dz).squareRoot()
-    }
-
-    // WGS84 geodetic -> ECEF.
-    private static func ecefMeters(latDeg: Double, lonDeg: Double, altMeters: Double) -> (x: Double, y: Double, z: Double) {
-        let a = 6_378_137.0
-        let f = 1.0 / 298.257_223_563
-        let e2 = f * (2.0 - f)
-
-        let lat = latDeg * .pi / 180.0
-        let lon = lonDeg * .pi / 180.0
-
-        let sinLat = sin(lat)
-        let cosLat = cos(lat)
-        let sinLon = sin(lon)
-        let cosLon = cos(lon)
-
-        let n = a / (1.0 - e2 * sinLat * sinLat).squareRoot()
-        let x = (n + altMeters) * cosLat * cosLon
-        let y = (n + altMeters) * cosLat * sinLon
-        let z = (n * (1.0 - e2) + altMeters) * sinLat
-        return (x, y, z)
+        guard let first = positions.first, positions.count >= 2 else { return nil }
+        let last = positions[min(2, positions.count - 1)]
+        let elapsed = Double(last.timestamp - first.timestamp)
+        guard elapsed > 0, first.slantRangeKm.isFinite, last.slantRangeKm.isFinite else { return nil }
+        return (last.slantRangeKm - first.slantRangeKm) * 1_000 / elapsed
     }
 }

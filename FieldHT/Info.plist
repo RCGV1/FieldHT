@@ -12,7 +12,6 @@
  	<string>FieldHT uses your location to compute satellite passes and pointing.</string>
  	<key>UIBackgroundModes</key>
 	<array>
-		<string>bluetooth-peripheral</string>
 		<string>bluetooth-central</string>
 	</array>
 </dict>

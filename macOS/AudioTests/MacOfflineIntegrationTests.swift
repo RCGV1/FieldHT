@@ -7,6 +7,32 @@ import FieldHTMacCore
 
 @MainActor
 final class MacOfflineIntegrationTests: XCTestCase {
+    func testNoiseReductionVisibilityAndSettingsPreservationAcrossReconnect() async throws {
+        let peer = MacOfflineRadio()
+        peer.setStoredNoiseReduction(true)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        defer { session.disconnect() }
+        try await connect(session)
+        XCTAssertFalse(session.showsNoiseReduction)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+
+        await session.updateSettings {
+            $0.micGain = 4
+            $0.noiseSuppressionEnabled = false
+        }
+        XCTAssertEqual(session.settings?.micGain, 4)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+
+        session.disconnect()
+        XCTAssertFalse(session.showsNoiseReduction)
+        peer.supportsNoiseReduction = true
+        try await connect(session)
+        XCTAssertTrue(session.showsNoiseReduction)
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, true)
+        await session.updateSettings { $0.noiseSuppressionEnabled = false }
+        XCTAssertEqual(session.settings?.noiseSuppressionEnabled, false)
+    }
+
     func testV147DisplayChoicesWriteAndReadBackWithoutChangingKISSFlags() async throws {
         let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
         try await connect(session)
@@ -25,6 +51,152 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(session.settings?.timeOffset, 23)
         XCTAssertEqual(session.settings?.kissEnabled, true)
         XCTAssertEqual(session.settings?.kissUploadTxMessage, true)
+    }
+
+    func testV147GPSAndWeatherReadbackAndReconnect() async throws {
+        let peer = MacOfflineRadio(settingsExtension: Data(repeating: 0, count: 6))
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        XCTAssertEqual(session.deviceInfo?.supportsNOAA, false)
+        session.disconnect()
+        peer.supportsNOAA = true
+        try await connect(session)
+        XCTAssertEqual(session.deviceInfo?.supportsNOAA, true)
+        XCTAssertEqual(Settings.weatherFrequenciesKHz, [162550, 162400, 162475, 162425, 162450, 162500, 162525])
+        let location = try XCTUnwrap(RadioCustomLocation(latitude: -37.5, longitude: -122.5))
+        try await session.saveCustomLocation(location)
+        XCTAssertEqual(session.settings?.gpsMode, .custom)
+        let stored = session.settings?.rawExtensionData
+        for channel in Settings.weatherFrequenciesKHz.indices {
+            await session.updateSettings {
+                $0.wxMode = channel % 3
+                $0.noaaCh = channel
+            }
+            XCTAssertNil(session.error)
+            XCTAssertEqual(session.settings?.wxMode, channel % 3)
+            XCTAssertEqual(session.settings?.noaaCh, channel)
+            XCTAssertEqual(session.settings?.gpsMode, .custom)
+        }
+        await session.updateSettings { $0.wxMode = 3; $0.noaaCh = 15 }
+        await session.updateSettings { $0.setGPSOn(true) }
+        XCTAssertEqual(session.settings?.gpsMode, .on)
+        XCTAssertEqual(session.settings?.positioningSystem, 7)
+        await session.updateSettings { $0.setGPSOn(false) }
+        session.disconnect()
+        try await connect(session)
+        XCTAssertEqual(session.settings?.gpsMode, .off)
+        XCTAssertEqual(session.settings?.positioningSystem, 0)
+        XCTAssertEqual(session.settings?.rawExtensionData, stored)
+        XCTAssertEqual(session.settings?.wxMode, 3)
+        XCTAssertEqual(session.settings?.noaaCh, 15)
+    }
+
+    func testCustomLocationSurvivesAnUnrelatedEditAndDisable() async throws {
+        let peer = MacOfflineRadio(settingsExtension: Data(repeating: 0, count: 6))
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        defer { session.disconnect() }
+        try await connect(session)
+        XCTAssertTrue(session.canEditCustomLocation)
+
+        let location = try XCTUnwrap(RadioCustomLocation(latitude: -37.5, longitude: -122.5))
+        try await session.saveCustomLocation(location)
+        let stored = try XCTUnwrap(session.settings)
+        XCTAssertTrue(stored.useCustomLocation)
+        XCTAssertEqual(RadioCustomLocation(settings: stored), location)
+
+        await session.updateSettings { $0.disTone.toggle() }
+        XCTAssertNotEqual(session.settings?.disTone, stored.disTone)
+        XCTAssertEqual(session.settings?.rawExtensionData, stored.rawExtensionData)
+        try await session.saveCustomLocation(nil)
+        XCTAssertEqual(session.settings?.useCustomLocation, false)
+        XCTAssertEqual(session.settings?.rawExtensionData, stored.rawExtensionData)
+    }
+
+    func testV147PowerAndAudioChoicesRoundTripIndependently() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        let twoHours = try XCTUnwrap(RadioPresentation.autoPowerOffOptions.first { $0.label == "2 hours" })
+        let speakerOff = try XCTUnwrap(RadioPresentation.radioSpeakerChoices(current: 0).first { $0.label == "Off" })
+        let bluetoothGain = try XCTUnwrap(RadioPresentation.micGainOptions.first { $0.label == "+6 dB" })
+        await session.updateSettings {
+            $0.micGain = 3
+            $0.disableBluetoothMic = true
+        }
+        await session.updateSettings { $0.autoPowerOff = twoHours.value }
+        await session.updateSettings { $0.localSpeaker = speakerOff.value }
+        await session.updateSettings { $0.btMicGain = bluetoothGain.value }
+
+        XCTAssertEqual(session.settings?.autoPowerOff, 4)
+        XCTAssertEqual(session.settings?.localSpeaker, 2)
+        XCTAssertEqual(session.settings?.micGain, 3)
+        XCTAssertEqual(session.settings?.btMicGain, 5)
+        XCTAssertEqual(session.settings?.disableBluetoothMic, true)
+    }
+
+    func testStartupTextPastedLineEndingsPreserveSpacingAndBlankLines() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let pasted = "  AB  \r\n\r\nCD\rEF\n GH \n"
+        let saved = try await session.saveStartupText(pasted, replacing: original)
+        let reloaded = try await session.readStartupText()
+        XCTAssertEqual(reloaded, saved)
+        XCTAssertEqual(Array(saved.text.utf8), Array("  AB  \n\nCD\nEF\n GH \n".utf8))
+        XCTAssertEqual(saved.color, original.color)
+    }
+
+    func testStartupTextCountsNormalizedBytesAndRejectsSeventhLineBeforeWrite() async throws {
+        let session = MacRadioSession(link: MacOfflineRadio(), offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let prefix = String(repeating: "A", count: 244)
+        let saved = try await session.saveStartupText(prefix + "\r\n1\r\n2\r\n3", replacing: original)
+        XCTAssertEqual(saved.text.utf8.count, 250)
+        do {
+            _ = try await session.saveStartupText("a\rb\rc\rd\re\rf\rg", replacing: saved)
+            XCTFail("A seventh line must not be written")
+        } catch StartupText.Failure.tooManyLines {}
+        let reloaded = try await session.readStartupText()
+        XCTAssertEqual(reloaded, saved)
+    }
+
+    func testStartupTextColorOnlyChangesVerifyAndPreserveHeader() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let original = try await session.readStartupText()
+        let cyan = StartupTextColor.encode(rgb: 0x33CCFF, preserving: original.color)
+        XCTAssertEqual(cyan, 0x1233CCFF)
+        XCTAssertEqual(StartupTextColor.rgb(cyan), 0x33CCFF)
+
+        peer.ignoreNextStartupWrite = true
+        let unchanged = try await session.saveStartupText(original.text, color: original.color, replacing: original)
+        XCTAssertEqual(unchanged, original)
+        do {
+            _ = try await session.saveStartupText(original.text, color: cyan, replacing: original)
+            XCTFail("A color-only save must check the returned header")
+        } catch StartupText.Failure.unconfirmed {}
+
+        let saved = try await session.saveStartupText(original.text, color: cyan, replacing: original)
+        XCTAssertEqual(saved.text, original.text)
+        XCTAssertEqual(saved.color, 0x1233CCFF)
+        do {
+            _ = try await session.saveStartupText("Stale", replacing: original)
+            XCTFail("A color-only change must invalidate stale editors")
+        } catch StartupText.Failure.changed {}
+
+        let reset = StartupTextColor.defaultWord(preserving: saved.color)
+        XCTAssertEqual(reset, 0x12000000)
+        XCTAssertNil(StartupTextColor.rgb(reset))
+        let result = try await session.saveStartupText("FIELD TEST", color: reset, replacing: saved)
+        XCTAssertEqual(result.text, "FIELD TEST")
+        XCTAssertEqual(result.color, reset)
     }
 
     func testStartupTextPreservesColorAndVerifiesReadback() async throws {
@@ -80,21 +252,61 @@ final class MacOfflineIntegrationTests: XCTestCase {
         try await connect(session)
         defer { session.disconnect() }
 
-        var draft = try await session.readBeaconSettings()
+        let baseline = try await session.readBeaconSettings()
+        var draft = baseline
         draft.setPTTReleaseMode(.rogerBeep)
-        let beep = try await session.saveBeaconSettings(draft)
+        let beep = try await session.saveBeaconSettings(draft, from: baseline)
         XCTAssertEqual(beep.pttReleaseMode, .rogerBeep)
         draft = beep
         draft.setPTTReleaseMode(.gps)
         peer.ignoreNextBeaconWrite = true
         do {
-            _ = try await session.saveBeaconSettings(draft)
+            _ = try await session.saveBeaconSettings(draft, from: beep)
             XCTFail("Roger Beep must be cleared on readback")
         } catch BeaconSaveError.unconfirmed(let fields) {
             XCTAssertEqual(fields, ["PTT Release"])
         }
-        let gps = try await session.saveBeaconSettings(draft)
+        let gps = try await session.saveBeaconSettings(draft, from: beep)
         XCTAssertEqual(gps.pttReleaseMode, .gps)
+    }
+
+    func testBeaconStaleEditorCannotReenableSharingAndExplicitOffWins() async throws {
+        let peer = MacOfflineRadio(beaconBodyLength: 52)
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let initial = try await session.readBeaconSettings()
+        var on = initial
+        on.packetFormat = .aprs
+        on.aprsCallsign = "N0CALL"
+        on.locationShareInterval = 60
+        on.shouldShareLocation = true
+        on.smartBeaconEnabled = true
+        let baseline = try await session.saveBeaconSettings(on, from: initial)
+
+        var independent = baseline
+        independent.locationShareInterval = 120
+        independent.aprsSymbol = "/b"
+        _ = try await session.saveBeaconSettings(independent, from: baseline)
+
+        var off = baseline
+        off.shouldShareLocation = false
+        off.smartBeaconEnabled = false
+        off.locationShareInterval = 0
+        let confirmed = try await session.saveBeaconSettings(off, from: baseline)
+        XCTAssertFalse(confirmed.shouldShareLocation)
+        XCTAssertFalse(confirmed.smartBeaconEnabled)
+        XCTAssertEqual(confirmed.locationShareInterval, 0)
+        XCTAssertEqual(confirmed.aprsSymbol, "/b")
+
+        var stale = baseline
+        stale.beaconMessage = "Edited"
+        let merged = try await session.saveBeaconSettings(stale, from: baseline)
+        XCTAssertEqual(merged.beaconMessage, "Edited")
+        XCTAssertFalse(merged.shouldShareLocation)
+        XCTAssertFalse(merged.smartBeaconEnabled)
+        XCTAssertEqual(merged.locationShareInterval, 0)
+        XCTAssertEqual(merged.aprsSymbol, "/b")
     }
 
     func testBeaconSaveUsesTheConnectedRadiosPayloadLength() async throws {
@@ -103,9 +315,10 @@ final class MacOfflineIntegrationTests: XCTestCase {
             let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
             try await connect(session)
             defer { session.disconnect() }
-            var draft = try await session.readBeaconSettings()
+            let baseline = try await session.readBeaconSettings()
+            var draft = baseline
             draft.beaconMessage = "Revised"
-            let confirmed = try await session.saveBeaconSettings(draft)
+            let confirmed = try await session.saveBeaconSettings(draft, from: baseline)
             XCTAssertEqual(ProtocolEncoder.encodeBeaconSettings(confirmed).count, count)
             XCTAssertEqual(confirmed.micEType, count == 52 ? 0 : nil)
             XCTAssertEqual(confirmed.beaconMessage, "Revised")
@@ -118,7 +331,8 @@ final class MacOfflineIntegrationTests: XCTestCase {
         try await connect(session)
         XCTAssertFalse(session.canTransmit)
 
-        var draft = try await session.readBeaconSettings()
+        let baseline = try await session.readBeaconSettings()
+        var draft = baseline
         draft.packetFormat = .aprs
         draft.aprsCallsign = " n0call-7 "
         draft.aprsSymbol = "/b"
@@ -127,7 +341,7 @@ final class MacOfflineIntegrationTests: XCTestCase {
 
         peer.ignoreNextBeaconWrite = true
         do {
-            _ = try await session.saveBeaconSettings(draft)
+            _ = try await session.saveBeaconSettings(draft, from: baseline)
             XCTFail("An acknowledgment alone must not count as a successful save")
         } catch BeaconSaveError.unconfirmed(let fields) {
             XCTAssertTrue(fields.contains("Packet Format"))
@@ -136,11 +350,11 @@ final class MacOfflineIntegrationTests: XCTestCase {
         var invalid = draft
         invalid.aprsCallsign = "TOOLONG"
         do {
-            _ = try await session.saveBeaconSettings(invalid)
+            _ = try await session.saveBeaconSettings(invalid, from: baseline)
             XCTFail("An invalid callsign must be rejected")
         } catch BeaconSaveError.invalid {}
 
-        let saved = try await session.saveBeaconSettings(draft)
+        let saved = try await session.saveBeaconSettings(draft, from: baseline)
         XCTAssertEqual(saved.aprsCallsign, "N0CALL")
         XCTAssertEqual(saved.aprsSSID, 7)
         XCTAssertEqual(saved.aprsSymbol, "/b")
@@ -151,10 +365,11 @@ final class MacOfflineIntegrationTests: XCTestCase {
         await session.updateSettings { $0.kissEnabled = true }
         XCTAssertEqual(session.settings?.kissEnabled, true)
 
+        draft = saved
         draft.aprsSymbol = "A#"
         peer.ignoreNextBeaconWrite = true
         do {
-            _ = try await session.saveBeaconSettings(draft)
+            _ = try await session.saveBeaconSettings(draft, from: saved)
             XCTFail("An unchanged icon on the radio must be reported")
         } catch BeaconSaveError.unconfirmed(let fields) {
             XCTAssertEqual(fields, ["Icon"])
@@ -231,13 +446,14 @@ final class MacOfflineIntegrationTests: XCTestCase {
         try await connect(session)
         defer { session.disconnect() }
 
-        var draft = try await session.readBeaconSettings()
+        let baseline = try await session.readBeaconSettings()
+        var draft = baseline
         draft.packetFormat = .aprs
         draft.aprsCallsign = "N0CALL-7"
         draft.aprsSymbol = "/b"
         peer.disconnectBeforeBeaconReadback = true
         do {
-            _ = try await session.saveBeaconSettings(draft)
+            _ = try await session.saveBeaconSettings(draft, from: baseline)
             XCTFail("The save must remain unconfirmed when its readback loses the link.")
         } catch MacRadioError.notConnected {}
         XCTAssertFalse(session.connected)
@@ -360,6 +576,14 @@ final class MacOfflineIntegrationTests: XCTestCase {
         defer { session.disconnect() }
         XCTAssertTrue(session.memoryChannels.contains { $0.channelID == 29 })
 
+        let nameDeadline = ContinuousClock.now + .seconds(1)
+        while session.regionNames.last != "Fixture 2", ContinuousClock.now < nameDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let initialNameReads = peer.regionNameReads
+        XCTAssertEqual(initialNameReads, 2)
+
+        let changeStarted = ContinuousClock.now
         peer.groupChangeBeforeNextChannelReply = (region: 1, selectedSlot: 4)
         session.refreshChannels()
         try await waitForReady(session)
@@ -368,10 +592,8 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertFalse(session.memoryChannels.contains { $0.name == "Local Test" })
         XCTAssertEqual(session.channel(for: .a)?.name, "Group Two")
         XCTAssertEqual(session.settings?.channelA, 4)
-        let nameDeadline = ContinuousClock.now + .seconds(1)
-        while session.regionNames.last != "Fixture 2", ContinuousClock.now < nameDeadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        XCTAssertEqual(peer.regionNameReads, initialNameReads)
+        print("Mac command fixture: switched and synced a 30-slot group in \(ContinuousClock.now - changeStarted), with no repeated group-name reads.")
         XCTAssertEqual(session.regionNames, ["Fixture 1", "Fixture 2"])
     }
 
@@ -450,6 +672,69 @@ final class MacOfflineIntegrationTests: XCTestCase {
         XCTAssertEqual(verified, 4)
         XCTAssertEqual(session.channels.first { $0.channelID == 3 }?.name, "123456789")
         session.disconnect()
+    }
+
+    func testBulkPreviewCannotOverwriteANewlyOccupiedSlot() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let rows = try MacChannelImport.parse("3,146.550,,Monitor", slotCount: 64)
+        let plan = try await session.prepareBulkChannels(rows)
+        XCTAssertTrue(try XCTUnwrap(plan.channels.first).txDisable)
+
+        // While the preview remains open, another editor programs a TX-capable memory.
+        var other = try XCTUnwrap(session.channels.first { $0.channelID == 0 })
+        other.channelID = 2
+        other.name = "Other"
+        other.txDisable = false
+        peer.setMemoryFixture(other, region: 0)
+        do {
+            try await session.programBulkChannels(plan, startingAt: 0, shouldStop: { false }) {
+                XCTFail("Stale preview was verified")
+            }
+            XCTFail("Programming should require a fresh preview")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Preview"))
+        }
+        let read = try MacChannelImport.parse("3,,,", slotCount: 64)
+        let untouched = try await session.prepareBulkChannels(read)
+        XCTAssertEqual(untouched.channels.first?.name, "Other")
+        XCTAssertEqual(untouched.channels.first?.rxFreq, other.rxFreq)
+    }
+
+    func testBulkResumeAcceptsAlreadyAppliedUnverifiedSlot() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+        let rows = try MacChannelImport.parse("1,,,Renamed", slotCount: 64)
+        let plan = try await session.prepareBulkChannels(rows)
+        peer.setMemoryFixture(try XCTUnwrap(plan.channels.first), region: 0)
+        var verified = 0
+        try await session.programBulkChannels(plan, startingAt: 0, shouldStop: { false }) { verified += 1 }
+        XCTAssertEqual(verified, 1)
+    }
+
+    func testBulkRenamePreservesBothPowerFlagsDisplayedAsHigh() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        try await connect(session)
+        defer { session.disconnect() }
+
+        var channel = try XCTUnwrap(session.channels.first { $0.channelID == 0 })
+        channel.txAtMaxPower = true
+        channel.txAtMedPower = true
+        peer.setMemoryFixture(channel, region: 0)
+        let rows = try MacChannelImport.parse("slot,rx,tx,name\n1,,,Renamed", slotCount: 64)
+        let plan = try await session.prepareBulkChannels(rows)
+        XCTAssertEqual(plan.channels.first?.transmitPower, .high)
+        try await session.programBulkChannels(plan, startingAt: 0, shouldStop: { false }, verified: {})
+        let saved = try XCTUnwrap(session.channels.first { $0.channelID == 0 })
+        XCTAssertEqual(saved.name, "Renamed")
+        XCTAssertEqual(saved.transmitPower, .high)
+        XCTAssertTrue(saved.txAtMaxPower)
+        XCTAssertTrue(saved.txAtMedPower)
     }
 
     func testBulkBatchTiming() async throws {

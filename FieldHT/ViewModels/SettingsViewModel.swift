@@ -12,7 +12,6 @@ import Combine
 @MainActor
 public class SettingsViewModel: ObservableObject {
     @Published public var settings: Settings?
-    @Published public var isLoading: Bool = false
     @Published public var errorMessage: String?
     @Published public var isSaving: Bool = false
 
@@ -27,12 +26,13 @@ public class SettingsViewModel: ObservableObject {
     @Published public var pfLastRedirect: PFRedirect?
     
     private var radioController: RadioController?
-    private var settingsTask: Task<Void, Never>?
+    private var sessionID: UUID?
     private var saveTask: Task<Void, Never>?
     private var pendingSettings: Settings?
+    private var pendingSettingsBaseline: Settings?
     private var pfLoadTask: Task<Void, Never>?
     private var pfSaveTask: Task<Void, Never>?
-    private var eventHandler: (() -> Void)?
+    private var settingsObservation: AnyCancellable?
 
     private struct LastPFEdit {
         let buttonID: Int
@@ -60,95 +60,52 @@ public class SettingsViewModel: ObservableObject {
     }
 #endif
     
-    /// Set the radio controller and load settings
+    /// The connection already has a settings snapshot before the manager marks it ready.
     public func setRadioController(_ controller: RadioController?) {
-        print("SettingsViewModel: setRadioController called with \(controller == nil ? "nil" : "controller")")
-        // Cancel previous tasks
-        settingsTask?.cancel()
+        let session = controller?.sessionID
+        if controller === radioController, sessionID == session {
+            if saveTask == nil, let latest = controller?.state?.settings, settings != latest {
+                settings = latest
+            }
+            return
+        }
+
+        settingsObservation = nil
         saveTask?.cancel()
         saveTask = nil
         pendingSettings = nil
+        pendingSettingsBaseline = nil
         isSaving = false
+        errorMessage = nil
         pfLoadTask?.cancel()
         pfSaveTask?.cancel()
-        eventHandler?()
-        
+        pfConfig = nil
+        supportedPFActions = PFEffectType.knownCases
+        pfErrorMessage = nil
+        pfNoticeMessage = nil
+        pfLockedSlots = []
+        pfLastRedirect = nil
+        lastPFEdit = nil
+        isPFLoading = false
+        isPFSaving = false
+
         radioController = controller
-        
-        if let controller = controller {
-            loadSettings()
-            observeSettingsChanges(controller)
-        } else {
-            settings = nil
-            pfConfig = nil
-            supportedPFActions = PFEffectType.knownCases
-            print("SettingsViewModel: Controller is nil, settings cleared")
-        }
-    }
-    
-    public func retryLoad() {
-        print("SettingsViewModel: Retrying load...")
-        loadSettings()
-    }
-    
-    /// Load settings from the radio
-    private func loadSettings() {
-        guard let radioController = radioController else {
-            print("SettingsViewModel: loadSettings failed - no radio controller")
-            return
-        }
-        
-        isLoading = true
-        errorMessage = nil
-        print("SettingsViewModel: Starting load settings...")
-        
-        settingsTask = Task {
-            // Wait a bit to ensure radio is fully hydrated after connection
-            // The radio needs time to complete the hydrate() process
-            try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
-            
-            // Check if radio is connected and has state
-            guard radioController.isConnected else {
-                await MainActor.run {
-                    self.errorMessage = "Radio not fully connected"
-                    self.isLoading = false
-                    print("SettingsViewModel: Radio not connected (isConnected=false), cannot load settings")
-                }
-                return
-            }
-            
-            // Access settings - isConnected already ensures state != nil
-            // so this should be safe, but we'll add a check anyway
-            await MainActor.run {
-                // Double-check connection status on main actor
-                guard radioController.isConnected else {
-                    self.errorMessage = "Radio disconnected during load"
-                    self.isLoading = false
-                    print("SettingsViewModel: Radio disconnected during load check")
-                    return
-                }
-                
-                // Access settings - this is safe if isConnected is true
-                let currentSettings = radioController.settings
-                self.settings = currentSettings
-                self.isLoading = false
-                self.errorMessage = nil
-                print("SettingsViewModel: Successfully loaded settings - Channel A: \(currentSettings.channelA), Channel B: \(currentSettings.channelB)")
-            }
-        }
-    }
-    
-    /// Observe settings changes from the radio
-    private func observeSettingsChanges(_ controller: RadioController) {
-        eventHandler = controller.addEventHandler { [weak self] event in
-            Task { @MainActor in
-                guard let self = self else { return }
-                if case .settingsChanged(let newSettings) = event {
-                    self.settings = newSettings
+        sessionID = session
+        settings = controller?.state?.settings
+        guard let controller else { return }
+        settingsObservation = controller.$state
+            .map { $0?.settings }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self, weak controller] _ in
+                Task { @MainActor in
+                    guard let self, let controller, self.sessionID == session,
+                          controller.sessionID == session, self.saveTask == nil else { return }
+                    self.settings = controller.state?.settings
                 }
             }
-        }
     }
+
     var isDualWatchOn: Bool {
         return settings?.doubleChannel != ChannelType.off.toProtocolValue()
     }
@@ -169,7 +126,8 @@ public class SettingsViewModel: ObservableObject {
             return
         }
         
-        // Optimistic update
+        // Retain the pre-edit state even when several changes are coalesced.
+        if pendingSettings == nil { pendingSettingsBaseline = settings ?? radioController.settings }
         self.settings = newSettings
         
         pendingSettings = newSettings
@@ -183,15 +141,20 @@ public class SettingsViewModel: ObservableObject {
 
     private func flushPendingSettings(using radioController: RadioController) async {
         while !Task.isCancelled, self.radioController === radioController, let nextSettings = pendingSettings {
+            let baseline = pendingSettingsBaseline
             pendingSettings = nil
+            pendingSettingsBaseline = nil
             isSaving = true
             errorMessage = nil
             print("SettingsViewModel: Attempting to save settings: \(nextSettings)")
 
             do {
-                try await radioController.setSettings(nextSettings)
+                try await radioController.setSettings(nextSettings, basedOn: baseline)
+                guard !Task.isCancelled else { return }
+                if pendingSettings == nil, self.radioController === radioController { settings = radioController.settings }
                 print("SettingsViewModel: Settings saved successfully")
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
                 print("SettingsViewModel: Failed to save settings. Error: \(error)")
                 if let protocolError = error as? ProtocolError,
@@ -200,13 +163,13 @@ public class SettingsViewModel: ObservableObject {
                 }
 
                 if pendingSettings == nil,
-                   let refreshedSettings = try? await radioController.refreshSettings() {
+                   let refreshedSettings = try? await radioController.refreshSettings(), !Task.isCancelled {
                     settings = refreshedSettings
                 }
             }
         }
 
-        if self.radioController === radioController {
+        if !Task.isCancelled, self.radioController === radioController {
             isSaving = false
             saveTask = nil
         }
@@ -429,14 +392,14 @@ public class SettingsViewModel: ObservableObject {
 
     /// Update wxMode
     public func updateWxMode(_ value: Int) {
-        guard var current = settings else { return }
+        guard (0...2).contains(value), var current = settings else { return }
         current.wxMode = value
         updateSettings(current)
     }
 
     /// Update noaaCh
     public func updateNoaaCh(_ value: Int) {
-        guard var current = settings else { return }
+        guard Settings.weatherFrequenciesKHz.indices.contains(value), var current = settings else { return }
         current.noaaCh = value
         updateSettings(current)
     }
@@ -446,6 +409,27 @@ public class SettingsViewModel: ObservableObject {
         guard var current = settings else { return }
         current.aghfpCallMode = value
         updateSettings(current)
+    }
+
+    func updateGPSOn(_ enabled: Bool) {
+        guard let controller = radioController, controller.deviceInfo.firmwareVersion == 147,
+              !isSaving, saveTask == nil else { return }
+        isSaving = true
+        errorMessage = nil
+        saveTask = Task { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            var failure: String?
+            do {
+                // Reapply both fields to a fresh snapshot, even if one matched the old draft.
+                try await controller.updateSettings { $0.setGPSOn(enabled) }
+            } catch {
+                failure = error.localizedDescription
+            }
+            guard !Task.isCancelled, self.radioController === controller else { return }
+            self.settings = controller.settings
+            await self.flushPendingSettings(using: controller)
+            if let failure { self.errorMessage = failure }
+        }
     }
 
     /// Update positioningSystem
@@ -485,14 +469,39 @@ public class SettingsViewModel: ObservableObject {
         updateSettings(current)
     }
 
+    var canEditCustomLocation: Bool {
+        guard let radioController else { return false }
+        return RadioCustomLocation.isAvailable(firmware: radioController.deviceInfo.firmwareVersion, settings: settings)
+    }
+
+    func saveCustomLocation(_ location: RadioCustomLocation?) async throws {
+        guard let controller = radioController, canEditCustomLocation, !isSaving else {
+            throw RadioMaintenanceError.operationInProgress
+        }
+        try await controller.updateSettings { RadioCustomLocation.apply(location, to: &$0) }
+        guard radioController === controller else { throw BLEError.notConnected }
+        settings = controller.settings
+    }
+
+    var showsNoiseReduction: Bool {
+        guard let radioController, radioController.isConnected else { return false }
+        return radioController.deviceInfo.supportsNoiseReduction != false
+    }
+
     public func updateNoiseSuppressionEnabled(_ value: Bool) {
-        guard var current = settings else { return }
+        guard showsNoiseReduction, var current = settings else { return }
         current.noiseSuppressionEnabled = value
         updateSettings(current)
     }
 
+    func refreshPFConfig() async {
+        loadPFConfig()
+        await pfLoadTask?.value
+    }
+
     /// Load PF configuration from the radio
     public func loadPFConfig() {
+        guard !isPFLoading, !isPFSaving else { return }
         guard let radioController = radioController else {
             pfErrorMessage = "Not connected to radio"
             return
@@ -512,6 +521,7 @@ public class SettingsViewModel: ObservableObject {
                 let supportedActions = try await actionsTask
                  
                 await MainActor.run {
+                    guard !Task.isCancelled, self.radioController === radioController else { return }
                     self.pfConfig = config
                     self.supportedPFActions = supportedActions
                     self.isPFLoading = false
@@ -525,6 +535,7 @@ public class SettingsViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled, self.radioController === radioController else { return }
                     self.isPFLoading = false
                     self.pfErrorMessage = "Failed to load PF config: \(error.localizedDescription)"
                     print("SettingsViewModel: Failed to load PF config: \(error)")
@@ -629,10 +640,11 @@ public class SettingsViewModel: ObservableObject {
                 // Read-back verification (keeps UI in sync with device-defined slots)
                 // Some firmwares apply PF writes asynchronously and/or normalize entries.
                 // Poll until results stabilize to avoid transient diffs.
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try await Task.sleep(nanoseconds: 250_000_000)
                 let verified = try await self.readPFStable(radioController, timeoutNanoseconds: 2_000_000_000)
 
                 await MainActor.run {
+                    guard !Task.isCancelled, self.radioController === radioController else { return }
                     self.pfConfig = verified
                     self.isPFSaving = false
                     print("SettingsViewModel: Successfully saved PF config")
@@ -683,6 +695,7 @@ public class SettingsViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled, self.radioController === radioController else { return }
                     self.isPFSaving = false
                     self.pfErrorMessage = "Failed to save PF config: \(error.localizedDescription)"
                     print("SettingsViewModel: Failed to save PF config: \(error)")
@@ -897,7 +910,7 @@ public class SettingsViewModel: ObservableObject {
     }
 
     private func effectName(_ effect: PFEffectType) -> String {
-        effect.shortName
+        effect.shortName(firmwareVersion: radioController?.deviceInfo.firmwareVersion ?? 0)
     }
 
     private func triggerName(_ action: PFActionType) -> String {

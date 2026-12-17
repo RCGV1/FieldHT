@@ -6,11 +6,18 @@ public class RadioController: ObservableObject {
     private enum ChannelHydrationDecision {
         case suspended
         case waitForRegionSwitch
-        case waitForExisting(Task<[String], Error>, canJoin: Bool)
-        case started(UUID, Task<[String], Error>)
+        case waitForExisting(Task<Void, Error>, canJoin: Bool)
+        case started(UUID, Task<Void, Error>)
     }
 
     private let connection: CommandConnection
+    private let beaconWritePermit = AsyncSemaphore(value: 1)
+    private let settingsWritePermit = AsyncSemaphore(value: 1)
+    private let memoryScanPermit = AsyncSemaphore(value: 1)
+    private var dualWatchBeforeScan: Int?
+    private let frequencyModePermit = AsyncSemaphore(value: 1)
+    private var frequencyModeSession = UUID()
+    private var ownedSatelliteMode: (id: UUID, rxHz: UInt32, txHz: UInt32, previous: FrequencyModeStatus?)?
     
     @Published public private(set) var state: RadioState?
     @Published public private(set) var frequencyScanStatus: FrequencyModeStatus?
@@ -20,9 +27,10 @@ public class RadioController: ObservableObject {
     @Published public private(set) var isPerformingMaintenance = false
     private var channels: [Int: [Int: Channel]] = [:] // regionID -> channelID -> Channel
     private var backgroundHydrationTask: Task<Void, Never>?
-    private var channelHydrationTask: (id: UUID, regionID: Int, refreshRegionNames: Bool, task: Task<[String], Error>)?
+    private var channelHydrationTask: (id: UUID, regionID: Int, missingOnly: Bool, task: Task<Void, Error>)?
     private let channelHydrationLock = NSLock()
     private var regionSwitchInProgress = false
+    private var accessingTemporaryMemoryGroup = false
     private var channelHydrationSuspended = false
     private var removeConnectionEventHandler: (() -> Void)?
     private var vfoRefreshTasks: [Int: Task<Void, Never>] = [:]
@@ -149,12 +157,14 @@ public class RadioController: ObservableObject {
     }
 
     private func beginRegionSwitch() async throws {
+        let session = sessionID
         while true {
             try Task.checkCancellation()
+            guard session == sessionID, isConnected else { throw BLEError.notConnected }
 
             let activeHydration = withChannelHydrationLock {
                 if regionSwitchInProgress {
-                    return (isSwitching: true, task: nil as Task<[String], Error>?)
+                    return (isSwitching: true, task: nil as Task<Void, Error>?)
                 }
 
                 regionSwitchInProgress = true
@@ -169,7 +179,12 @@ public class RadioController: ObservableObject {
             if let task = activeHydration.task {
                 _ = try? await task.value
             }
-
+            // Callers install their defer only after acquisition succeeds.
+            guard session == sessionID, isConnected, !Task.isCancelled else {
+                endRegionSwitch()
+                try Task.checkCancellation()
+                throw BLEError.notConnected
+            }
             return
         }
     }
@@ -181,6 +196,8 @@ public class RadioController: ObservableObject {
     }
 
     private func restoreRegionAfterFailedSwitch(_ regionID: Int) async -> Bool {
+        let session = sessionID
+        guard isConnected else { return false }
         do {
             try await connection.setRegion(regionID)
         } catch {
@@ -189,8 +206,9 @@ public class RadioController: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 200_000_000)
 
-        guard let restoredStatus = await pollStatusUntilRegionMatches(regionID),
-              restoredStatus.currRegion == regionID else {
+        guard isConnected, session == sessionID,
+              let restoredStatus = await pollStatusUntilRegionMatches(regionID),
+              isConnected, session == sessionID, restoredStatus.currRegion == regionID else {
             return false
         }
 
@@ -198,7 +216,9 @@ public class RadioController: ObservableObject {
         return true
     }
 
-    private func switchHardwareRegionConfirming(_ regionID: Int, restoreRegionID: Int?) async throws -> Status {
+    private func switchHardwareRegionConfirming(_ regionID: Int, restoreRegionID: Int?, reloadBank: Bool = false) async throws -> Status {
+        let session = sessionID
+        guard isConnected else { throw BLEError.notConnected }
         var commandError: Error?
 
         do {
@@ -209,8 +229,15 @@ public class RadioController: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 200_000_000)
 
-        if let confirmedStatus = await pollStatusUntilRegionMatches(regionID),
-           confirmedStatus.currRegion == regionID {
+        // A disconnect during the settle delay can reconnect the same controller.
+        // Never publish, restore or tear down that new session for an old switch.
+        guard isConnected, session == sessionID else { throw BLEError.notConnected }
+        let confirmation = await pollStatusUntilRegionMatches(regionID)
+        guard isConnected, session == sessionID else { throw BLEError.notConnected }
+        if let confirmedStatus = confirmation, confirmedStatus.currRegion == regionID {
+            // A full switch must not count old slots as successful reads on a return visit.
+            // Temporary switches for names and single-slot operations keep the cache.
+            if reloadBank { channels[regionID] = [:] }
             await publishHydratedState(status: confirmedStatus)
             return confirmedStatus
         }
@@ -219,6 +246,7 @@ public class RadioController: ObservableObject {
             throw commandError ?? RadioError.regionSwitchFailed
         }
 
+        guard isConnected, session == sessionID else { throw BLEError.notConnected }
         setChannelHydrationSuspended(true)
         await disconnect()
         throw commandError ?? RadioError.regionSwitchFailed
@@ -296,9 +324,13 @@ public class RadioController: ObservableObject {
     }
     
     /// Connect to the radio
+    private(set) var sessionID = UUID()
+
     public func connect() async throws {
+        resetFrequencyModeSession()
         do {
             try await connection.connect()
+            await MainActor.run { self.sessionID = UUID() }
             setChannelHydrationSuspended(false)
             try await hydrate()
         } catch {
@@ -310,6 +342,7 @@ public class RadioController: ObservableObject {
     
     /// Disconnect from the radio
     public func disconnect() async {
+        resetFrequencyModeSession()
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
         cancelChannelHydration()
@@ -325,6 +358,7 @@ public class RadioController: ObservableObject {
     }
 
     public func handleTransportDidDisconnect() {
+        resetFrequencyModeSession()
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
         cancelChannelHydration()
@@ -387,8 +421,23 @@ public class RadioController: ObservableObject {
         status: Status? = nil,
         regionID: Int? = nil,
         refreshRegionNames: Bool = true,
-        preserveLiveStatus: Bool? = nil
+        preserveLiveStatus: Bool? = nil,
+        missingOnly: Bool = false
     ) async throws -> [String] {
+        try await hydrateChannelRecords(
+            deviceInfo: deviceInfo, status: status, regionID: regionID, preserveLiveStatus: preserveLiveStatus,
+            missingOnly: missingOnly
+        )
+        var names = await MainActor.run { self.regionNames }
+        if refreshRegionNames {
+            names = try await refreshMemoryGroupNames(count: (deviceInfo ?? self.deviceInfo).regionCount)
+        }
+        return names
+    }
+
+    private func hydrateChannelRecords(
+        deviceInfo: DeviceInfo?, status: Status?, regionID: Int?, preserveLiveStatus: Bool?, missingOnly: Bool
+    ) async throws {
         while true {
             try Task.checkCancellation()
 
@@ -409,7 +458,7 @@ public class RadioController: ObservableObject {
 
                 if let existingHydration = channelHydrationTask {
                     let canJoinExisting = existingHydration.regionID == currentRegion &&
-                        (existingHydration.refreshRegionNames || !refreshRegionNames)
+                        (missingOnly || !existingHydration.missingOnly)
                     return ChannelHydrationDecision.waitForExisting(existingHydration.task, canJoin: canJoinExisting)
                 }
 
@@ -419,14 +468,14 @@ public class RadioController: ObservableObject {
                         deviceInfo: activeDeviceInfo,
                         status: activeStatus,
                         regionID: currentRegion,
-                        refreshRegionNames: refreshRegionNames,
-                        preserveLiveStatus: shouldPreserveLiveStatus
+                        preserveLiveStatus: shouldPreserveLiveStatus,
+                        missingOnly: missingOnly
                     )
                 }
                 channelHydrationTask = (
                     id: taskID,
                     regionID: currentRegion,
-                    refreshRegionNames: refreshRegionNames,
+                    missingOnly: missingOnly,
                     task: task
                 )
                 return ChannelHydrationDecision.started(taskID, task)
@@ -440,16 +489,19 @@ public class RadioController: ObservableObject {
                 continue
             case .waitForExisting(let existingTask, let canJoinExisting):
                 if canJoinExisting {
-                    return try await existingTask.value
+                    try await existingTask.value
+                    try Task.checkCancellation()
+                    return
                 }
 
                 _ = try? await existingTask.value
                 continue
             case .started(let taskID, let task):
                 do {
-                    let regionNames = try await task.value
+                    try await task.value
                     clearChannelHydrationTask(id: taskID)
-                    return regionNames
+                    try Task.checkCancellation()
+                    return
                 } catch {
                     clearChannelHydrationTask(id: taskID)
                     throw error
@@ -462,9 +514,9 @@ public class RadioController: ObservableObject {
         deviceInfo activeDeviceInfo: DeviceInfo,
         status activeStatus: Status,
         regionID currentRegion: Int,
-        refreshRegionNames: Bool,
-        preserveLiveStatus: Bool
-    ) async throws -> [String] {
+        preserveLiveStatus: Bool,
+        missingOnly: Bool
+    ) async throws {
         let publishStatus = preserveLiveStatus ? nil : activeStatus
         var regionDict = channels[currentRegion] ?? [:]
         let startedAt = Date()
@@ -474,16 +526,25 @@ public class RadioController: ObservableObject {
         
         // Load region memory slots
         let maxChannelsToLoad = min(30, activeDeviceInfo.channelCount)
-        for i in 0..<maxChannelsToLoad {
+        let selectedSlots = await MainActor.run {
+            [activeStatus.currChID, self.state?.settings.channelA, self.state?.settings.channelB].compactMap { $0 }
+        }
+        var seen = Set<Int>()
+        let slots = (selectedSlots + Array(0..<maxChannelsToLoad))
+            .filter { (0..<maxChannelsToLoad).contains($0) && seen.insert($0).inserted }
+            .filter { !missingOnly || regionDict[$0] == nil }
+        let vfoSlots = [252, 251].filter { !missingOnly || regionDict[$0] == nil }
+        guard !slots.isEmpty || !vfoSlots.isEmpty else { return }
+        for (index, slot) in slots.enumerated() {
             try Task.checkCancellation()
 
             do {
-                let channel = try await readChannelForHydration(i)
+                let channel = try await readChannelForHydration(slot)
                 regionDict[channel.channelID] = channel
                 channels[currentRegion] = regionDict
                 loadedCount += 1
 
-                if loadedCount == 1 || loadedCount % channelHydrationBatchSize == 0 || i == maxChannelsToLoad - 1 {
+                if loadedCount == 1 || loadedCount % channelHydrationBatchSize == 0 || index == slots.count - 1 {
                     await publishHydratedState(status: publishStatus)
                 }
             } catch {
@@ -492,21 +553,28 @@ public class RadioController: ObservableObject {
                 }
 
                 lastError = error
-                failedChannelIDs.append(i)
-                print("RadioController: failed to hydrate channel \(i): \(error)")
+                failedChannelIDs.append(slot)
+                print("RadioController: failed to hydrate channel \(slot): \(error)")
             }
 
-            if i < maxChannelsToLoad - 1 {
+            if index + 1 < slots.count {
                 try await Task.sleep(nanoseconds: channelHydrationPacingNanoseconds)
             }
         }
         
         // Explicitly load VFO channels (ids 252, 251)
-        for vfoID in [252, 251] {
+        for vfoID in vfoSlots {
             try Task.checkCancellation()
 
             do {
-                let channel = try await readChannelForHydration(vfoID)
+                // Supplemental VFO reads share the command queue with user actions.
+                // Bound their delay on a bank switch, keeping normal retries on initial sync.
+                let channel: Channel
+                if withChannelHydrationLock({ regionSwitchInProgress }) {
+                    channel = try await connection.getChannel(vfoID, timeout: 1.25)
+                } else {
+                    channel = try await readChannelForHydration(vfoID)
+                }
                 regionDict[channel.channelID] = channel
                 loadedCount += 1
             } catch {
@@ -528,39 +596,36 @@ public class RadioController: ObservableObject {
         channels[currentRegion] = regionDict
         await publishHydratedState(status: publishStatus)
         
-        // Load regions names
-        var regionNames = await MainActor.run {
-            self.state?.regionNames ?? Self.placeholderRegionNames(regionCount: activeDeviceInfo.regionCount)
-        }
-        if refreshRegionNames && activeDeviceInfo.regionCount > 0 {
-            var loadedRegionNames: [String] = []
-            for i in 0..<activeDeviceInfo.regionCount {
-                try Task.checkCancellation()
-
-                do {
-                    let name = try await connection.getRegionName(i)
-                    loadedRegionNames.append(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Group \(i + 1)" : name)
-                } catch {
-                    loadedRegionNames.append("Group \(i + 1)")
-                }
-
-                try await Task.sleep(nanoseconds: 80_000_000)
-            }
-
-            if !loadedRegionNames.isEmpty {
-                regionNames = loadedRegionNames
-            }
-        }
-
-        if refreshRegionNames {
-            await publishHydratedState(status: publishStatus, regionNames: regionNames)
-        }
-
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000.0)
         let failureSummary = failedChannelIDs.isEmpty ? "none" : failedChannelIDs.map(String.init).joined(separator: ",")
         print("RadioController: hydrated \(loadedCount) channels for region \(currentRegion) in \(elapsedMs)ms; failed=\(failureSummary)")
-        
-        return regionNames
+    }
+
+    private func refreshMemoryGroupNames(count: Int) async throws -> [String] {
+        let original = await MainActor.run { self.regionNames }
+        var names = original
+        let limit = min(count, original.count)
+        for index in 0..<limit {
+            try Task.checkCancellation()
+            if let name = try? await connection.getRegionName(index).trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                names[index] = name
+            }
+            if index + 1 < limit {
+                try await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+        try Task.checkCancellation()
+        let refreshed = names
+        return try await MainActor.run {
+            try Task.checkCancellation()
+            guard var state = self.state else { throw RadioError.stateNotInitialized }
+            for index in 0..<min(limit, state.regionNames.count) where state.regionNames[index] == original[index] {
+                state.regionNames[index] = refreshed[index]
+            }
+            self.state = state
+            return state.regionNames
+        }
     }
 
     private func startBackgroundHydration(deviceInfo: DeviceInfo, status: Status) {
@@ -647,7 +712,7 @@ public class RadioController: ObservableObject {
 
     private func loadBeaconSettingsWithTimeout(timeoutNanoseconds: UInt64 = 1_000_000_000) async throws -> BeaconSettings {
         let beaconTask = Task<BeaconSettings, Error> {
-            try await connection.getBeaconSettings()
+            try await connection.getBeaconSettings(firmwareVersion: self.deviceInfo.firmwareVersion)
         }
 
         let timeoutTask = Task {
@@ -670,13 +735,20 @@ public class RadioController: ObservableObject {
 
     private func pollStatusUntilRegionMatches(_ regionID: Int, timeoutNanoseconds: UInt64 = 2_000_000_000, pollEveryNanoseconds: UInt64 = 200_000_000) async -> Status? {
         let start = DispatchTime.now().uptimeNanoseconds
-        while DispatchTime.now().uptimeNanoseconds - start < timeoutNanoseconds {
-            if let status = try? await connection.getStatus(), status.currRegion == regionID {
+        let session = sessionID
+        while isConnected, session == sessionID {
+            let status = try? await connection.getStatus()
+            guard isConnected, session == sessionID else { return nil }
+            if status?.currRegion == regionID || DispatchTime.now().uptimeNanoseconds - start >= timeoutNanoseconds {
                 return status
             }
-            try? await Task.sleep(nanoseconds: pollEveryNanoseconds)
+            do {
+                try await Task.sleep(nanoseconds: pollEveryNanoseconds)
+            } catch {
+                return status
+            }
         }
-        return try? await connection.getStatus()
+        return nil
     }
     
     /// Handle incoming events
@@ -708,12 +780,14 @@ public class RadioController: ObservableObject {
 
             switch event {
             case .statusChanged(let status):
+                guard !self.accessingTemporaryMemoryGroup else { return }
                 currentState.status = sanitizedStatus(status, fallback: currentState.status)
                 self.state = currentState
             case .radioStatusChanged(let status):
                 self.fmRadioStatus = status
             case .channelChanged(let channel):
-                guard self.isValidChannelID(channel.channelID, deviceInfo: currentState.deviceInfo) else { return }
+                guard !self.accessingTemporaryMemoryGroup,
+                      self.isValidChannelID(channel.channelID, deviceInfo: currentState.deviceInfo) else { return }
                 self.vfoRefreshTasks.removeValue(forKey: channel.channelID)?.cancel()
                 // Update channel in the appropriate region
                 let currentRegion = currentState.status.currRegion
@@ -735,8 +809,8 @@ public class RadioController: ObservableObject {
             case .beaconSettingsChanged(let settings):
                 currentState.beaconSettings = settings
                 self.state = currentState
-            case .positionChanged(let position):
-                print("RadioController: positionChanged \(position)")
+            case .positionChanged:
+                break
             case .tncDataFragmentReceived(let fragment):
                 print("RadioController: dataRxd fragment=\(fragment.fragmentID) final=\(fragment.isFinalFragment) bytes=\(fragment.data.count)")
             case .tncDataFragmentTransmitted(let fragment):
@@ -745,32 +819,65 @@ public class RadioController: ObservableObject {
                 self.frequencyScanStatus = status
                 self.frequencyScanStatusUpdatedAt = .now
             case .raw(let eventType, let data):
+                #if DEBUG
                 let hex = data.map { String(format: "%02hhx", $0) }.joined()
                 print("RadioController: raw event \(eventType) body=\(hex)")
+                #else
+                break
+                #endif
             }
         }
     }
     
-    /// Set channel directly
+    /// Direct writes share the editor's slot check, opaque-bit patch and verified readback.
     public func setChannel(_ channel: Channel) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        try await validateChannelForWrite(channel)
-        guard let currentState = state else {
-            throw RadioError.stateNotInitialized
-        }
-        
-        try await connection.setChannel(channel)
-        
-        let currentRegion = currentState.status.currRegion
-        var regionDict = self.channels[currentRegion] ?? [:]
-        regionDict[channel.channelID] = channel
-        self.channels[currentRegion] = regionDict
-        
-        await MainActor.run {
-            self.objectWillChange.send()
-        }
+        guard let state else { throw RadioError.stateNotInitialized }
+        let region = state.status.currRegion
+        let previous = channels[region]?[channel.channelID]
+        _ = try await writeVerifiedChannel(channel, replacing: previous, inRegion: region)
     }
-    
+
+    /// Save an editor draft only while its original radio slot and group still match.
+    func saveChannelEdit(_ draft: Channel, replacing original: Channel, inRegion region: Int) async throws -> Channel {
+        try await writeVerifiedChannel(draft, replacing: original, inRegion: region)
+    }
+
+    private func writeVerifiedChannel(_ draft: Channel, replacing expected: Channel?, inRegion region: Int) async throws -> Channel {
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+        guard isConnected, !isPerformingMaintenance,
+              (0..<deviceInfo.regionCount).contains(region), expected == nil || draft.channelID == expected?.channelID,
+              isValidChannelID(draft.channelID, deviceInfo: deviceInfo) else { throw ChannelPlanError.radioChanged }
+
+        let session = frequencyModeSession
+        try await validateChannelForWrite(draft)
+        let status = try await connection.getStatus()
+        guard status.currRegion == region, session == frequencyModeSession else { throw ChannelPlanError.radioChanged }
+        guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+        let raw = try await connection.readChannelPayload(draft.channelID)
+        let original = try ProtocolDecoder.decodeChannel(raw)
+        if let expected, expected != original { throw ChannelPlanError.slotChanged(draft.channelID) }
+        var draft = draft
+        if draft.reverseFrequency == nil { draft.reverseFrequency = original.reverseFrequency }
+        let beforeWrite = try await connection.getStatus()
+        guard beforeWrite.currRegion == region, frequencyModeSession == session else { throw ChannelPlanError.radioChanged }
+        guard !beforeWrite.isInTx else { throw RadioMaintenanceError.radioBusy }
+        try Task.checkCancellation()
+        let patched = try ProtocolEncoder.patchChannelPayload(raw, from: original, to: draft)
+        try await connection.writeChannelPayload(patched)
+        let readback = try await connection.getChannel(draft.channelID)
+        guard try await connection.getStatus().currRegion == region, frequencyModeSession == session else {
+            throw ChannelPlanError.radioChanged
+        }
+        guard ProtocolEncoder.encodeChannel(readback) == ProtocolEncoder.encodeChannel(draft) else {
+            throw RadioError.channelWriteUnconfirmed
+        }
+        channels[region, default: [:]][draft.channelID] = readback
+        objectWillChange.send()
+        return readback
+    }
+
     /// Update specific fields of a channel
     public func setChannel(_ channelID: Int, name: String? = nil, txFreq: Double? = nil, rxFreq: Double? = nil) async throws {
         guard let currentState = state else {
@@ -782,12 +889,16 @@ public class RadioController: ObservableObject {
         var channel: Channel
         if let existing = regionDict[channelID] {
             channel = existing
-        } else if channelID >= 250 {
-            channel = Channel.empty(channelID: channelID)
+        } else if [251, 252, 253].contains(channelID) {
+            // A timed-out supplemental VFO read must not turn a tuning edit into a blank record.
+            let session = sessionID
+            channel = try await connection.getChannel(channelID)
+            guard session == sessionID, status.currRegion == currentRegion else { throw ChannelPlanError.radioChanged }
         } else {
             throw RadioError.invalidChannelID
         }
         
+        let original = channel
         // Update channel properties if provided
         if let name = name {
             channel.name = name
@@ -799,8 +910,7 @@ public class RadioController: ObservableObject {
             channel.rxFreq = rxFreq
         }
         
-        // Use the direct method
-        try await setChannel(channel)
+        _ = try await writeVerifiedChannel(channel, replacing: original, inRegion: currentRegion)
     }
     
     /// Get battery voltage
@@ -835,8 +945,8 @@ public class RadioController: ObservableObject {
     }
 
     @MainActor
-    func saveStartupText(_ text: String, replacing previous: StartupText) async throws -> StartupText {
-        try await StartupText.save(text, replacing: previous, read: readStartupText) { body in
+    func saveStartupText(_ text: String, color: UInt32? = nil, replacing previous: StartupText) async throws -> StartupText {
+        try await StartupText.save(text, color: color, replacing: previous, read: readStartupText) { body in
             guard self.isConnected, !self.isPerformingMaintenance else { throw BLEError.notConnected }
             try await self.connection.writeStartupText(body)
         }
@@ -844,7 +954,7 @@ public class RadioController: ObservableObject {
 
     /// Get beacon settings
     public func getBeaconSettings() async throws -> BeaconSettings {
-        return try await connection.getBeaconSettings()
+        return try await connection.getBeaconSettings(firmwareVersion: self.deviceInfo.firmwareVersion)
     }
 
     /// Set beacon settings
@@ -855,14 +965,24 @@ public class RadioController: ObservableObject {
             throw RadioError.stateNotInitialized
         }
         
-        let validated = try settings.validatedForWriting()
-        let current = try await connection.getBeaconSettings()
-        let expected = validated.preservingWireFormat(of: current)
-        try await connection.setBeaconSettings(expected)
-        let confirmed = try await connection.getBeaconSettings()
-        await MainActor.run { state?.beaconSettings = confirmed }
-        try expected.confirmReadback(confirmed)
-        return confirmed
+        let session = sessionID
+        let baseline = try settings.rawProtocolPayload.map { try ProtocolDecoder.decodeBeaconSettings($0) }
+        return try await beaconWritePermit.withPermit {
+            try Task.checkCancellation()
+            guard self.isConnected, self.sessionID == session else { throw BLEError.notConnected }
+            let current = try await self.getBeaconSettings()
+            let expected = try settings.mergingChanges(from: baseline ?? current, into: current)
+            try Task.checkCancellation()
+            guard self.isConnected, self.sessionID == session else { throw BLEError.notConnected }
+            guard !self.isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+            try await self.connection.setBeaconSettings(expected)
+            guard self.isConnected, self.sessionID == session else { throw BLEError.notConnected }
+            let confirmed = try await self.getBeaconSettings()
+            guard self.isConnected, self.sessionID == session else { throw BLEError.notConnected }
+            self.state?.beaconSettings = confirmed
+            try expected.confirmReadback(confirmed)
+            return confirmed
+        }
     }
 
     public func getAPRSPath() async throws -> String {
@@ -874,21 +994,43 @@ public class RadioController: ObservableObject {
         try await connection.setAPRSPath(path)
     }
     
-    /// Set settings
-    public func setSettings(_ newSettings: Settings) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard state != nil else {
-            throw RadioError.stateNotInitialized
-        }
-        
-        try await connection.setSettings(newSettings)
-        
-        await MainActor.run {
-            guard var currentState = self.state else { return }
-            let previous = currentState.settings
-            currentState.settings = newSettings
-            self.state = currentState
-            self.refreshSelectedVFOs(previous: previous, current: newSettings)
+    /// Apply only the changes made to a settings draft.
+    public func setSettings(_ newSettings: Settings, basedOn baseline: Settings? = nil) async throws {
+        guard let original = baseline ?? state?.settings else { throw RadioError.stateNotInitialized }
+        try await updateSettings { latest in newSettings.applyEdits(from: original, to: &latest) }
+    }
+
+    func updateSettings(_ update: @escaping (inout Settings) -> Void) async throws {
+        let session = frequencyModeSession
+        try await settingsWritePermit.withPermit {
+            try Task.checkCancellation()
+            guard session == frequencyModeSession, isConnected, let state else { throw BLEError.notConnected }
+            guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+            let apply: (inout Settings) -> Void = { settings in
+                let storedNoiseReduction = settings.noiseSuppressionEnabled
+                update(&settings)
+                if state.deviceInfo.supportsNoiseReduction == false {
+                    settings.noiseSuppressionEnabled = storedNoiseReduction
+                }
+            }
+            let raw = try await connection.readSettingsPayload()
+            let patched = try ProtocolEncoder.patchSettingsPayload(raw, update: apply)
+            try Task.checkCancellation()
+            guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+            if patched != raw { try await connection.writeSettingsPayload(patched) }
+            let readback = patched == raw ? raw : try await connection.readSettingsPayload()
+            guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+            let confirmed = try ProtocolDecoder.decodeSettings(readback)
+            await MainActor.run {
+                guard var latest = self.state, session == self.frequencyModeSession else { return }
+                let previous = latest.settings
+                latest.settings = confirmed
+                self.state = latest
+                self.refreshSelectedVFOs(previous: previous, current: confirmed)
+            }
+            guard try ProtocolEncoder.settingsWriteMatches(original: raw, written: patched, readback: confirmed) else {
+                throw ProtocolError.decodeError("The radio did not confirm the settings change.")
+            }
         }
     }
 
@@ -922,26 +1064,99 @@ public class RadioController: ObservableObject {
         try await connection.setDigitalSignalEnabled(isEnabled)
     }
 
-    public func toggleScan() async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        // 12 is the PFEffectType for TOGGLE_CH_SCAN in DO_PROG_FUNC
-        try await connection.executePFAction(12)
+    @discardableResult
+    public func setMemoryScanning(_ requested: Bool?) async throws -> Bool {
+        try await memoryScanPermit.withPermit {
+            let session = frequencyModeSession
+            let current = try await connection.getStatus()
+            guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+            guard !current.isInTx else { throw RadioMaintenanceError.radioBusy }
+            let desired = requested ?? !current.isScan
+            guard desired != current.isScan else {
+                await publishHydratedState(status: current)
+                return desired
+            }
+            if deviceInfo.firmwareVersion >= 147 {
+                let prior = desired ? try await connection.getSettings().doubleChannel : nil
+                try Task.checkCancellation()
+                guard isConnected, session == frequencyModeSession else { throw BLEError.notConnected }
+                try await connection.executePFAction(12)
+                if let prior { dualWatchBeforeScan = prior }
+            } else {
+                try await updateSettings { $0.scan = desired }
+            }
+            for attempt in 0..<8 {
+                try Task.checkCancellation()
+                guard isConnected, session == frequencyModeSession else { throw BLEError.notConnected }
+                let status = try await connection.getStatus()
+                await publishHydratedState(status: status)
+                if status.isScan == desired {
+                    if !desired, let prior = dualWatchBeforeScan {
+                        try await updateSettings { latest in
+                            if latest.doubleChannel == 0 { latest.doubleChannel = prior }
+                        }
+                        dualWatchBeforeScan = nil
+                    } else {
+                        _ = try await refreshSettings()
+                    }
+                    return desired
+                }
+                if attempt < 7 { try await Task.sleep(for: .milliseconds(150)) }
+            }
+            throw ProtocolError.decodeError("The radio did not confirm the scan state.")
+        }
     }
 
     // MARK: - Frequency mode
+
+    private func resetFrequencyModeSession() {
+        frequencyModeSession = UUID()
+        ownedSatelliteMode = nil
+        dualWatchBeforeScan = nil
+    }
+
+    private static func frequencyModeHertz(_ mhz: Double) throws -> UInt32 {
+        // Validate the integer sent to the 30-bit field, including rounding at its upper bound.
+        let hz = (mhz * 1_000_000).rounded()
+        guard mhz >= 0, hz < Double(1 << 30) else {
+            throw ProtocolError.decodeError("Frequency cannot be represented in 30 bits")
+        }
+        return UInt32(hz)
+    }
 
     public func setFreqModeParameters(
         rxMHz: Double,
         txMHz: Double,
         rxSubAudio: SubAudio? = nil,
-        txSubAudio: SubAudio? = nil
+        txSubAudio: SubAudio? = nil,
+        satelliteOwner: UUID? = nil
     ) async throws {
+        let rxHzX = try Self.frequencyModeHertz(rxMHz)
+        let txHzX = try Self.frequencyModeHertz(txMHz)
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard rxMHz.isFinite, txMHz.isFinite, (0..<1073.741824).contains(rxMHz), (0..<1073.741824).contains(txMHz) else {
-            throw ProtocolError.decodeError("Invalid VFO frequency")
+        guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+
+        var previous: FrequencyModeStatus?
+        if let satelliteOwner {
+            if let ownedSatelliteMode, ownedSatelliteMode.id == satelliteOwner {
+                previous = ownedSatelliteMode.previous
+            } else {
+                let current = try? await connection.getFreqModeStatus()
+                try Task.checkCancellation()
+                guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+                guard !isPerformingMaintenance, !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+                if let current, current.mode == .off, current.rxMHz > 0, current.txMHz > 0 {
+                    previous = current
+                } else {
+                    previous = ownedSatelliteMode?.previous
+                }
+            }
         }
-        let rxHzX = UInt32(max(0, Int((rxMHz * 1_000_000.0).rounded())))
-        let txHzX = UInt32(max(0, Int((txMHz * 1_000_000.0).rounded())))
         try await connection.setFreqModeParameters(
             rxFreqHzX: rxHzX,
             txFreqHzX: txHzX,
@@ -951,7 +1166,48 @@ public class RadioController: ObservableObject {
             extendedParameter: 0x61A8,
             includeExtendedParameters: supportsExtendedFrequencyModeParameters
         )
+        if session == frequencyModeSession {
+            ownedSatelliteMode = satelliteOwner.map { ($0, rxHzX, txHzX, previous) }
+        }
         if !supportsFrequencyScanStatusNotifications { _ = try await connection.getFreqModeStatus() }
+    }
+
+    enum SatelliteModeExit: Equatable {
+        case finished
+        case transmitting
+    }
+
+    /// Leave native satellite mode only if the previous command still matches this tracking session.
+    @discardableResult
+    func leaveOwnedSatelliteMode(owner: UUID) async throws -> SatelliteModeExit {
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance,
+              let owned = ownedSatelliteMode, owned.id == owner else { return .finished }
+        guard !(try await connection.getStatus()).isInTx else { return .transmitting }
+        let mode = try await connection.getFreqModeStatus()
+        guard session == frequencyModeSession, isConnected, !isPerformingMaintenance else { return .finished }
+        guard mode.mode == .satellite, Int((mode.rxMHz * 1_000_000).rounded()) == Int(owned.rxHz),
+              Int((mode.txMHz * 1_000_000).rounded()) == Int(owned.txHz) else {
+            ownedSatelliteMode = nil
+            return .finished
+        }
+        guard !status.isInTx else { return .transmitting }
+        try Task.checkCancellation()
+        let previous = owned.previous
+        try await connection.setFreqModeParameters(
+            rxFreqHzX: previous.map { UInt32(($0.rxMHz * 1_000_000).rounded()) } ?? owned.rxHz,
+            txFreqHzX: previous.map { UInt32(($0.txMHz * 1_000_000).rounded()) } ?? owned.txHz,
+            rxSubAudio: previous == nil ? mode.rxSubAudio : previous?.rxSubAudio,
+            txSubAudio: previous == nil ? mode.txSubAudio : previous?.txSubAudio,
+            mode: .off, step: previous?.step ?? mode.step,
+            includeExtendedParameters: supportsExtendedFrequencyModeParameters,
+            readAcknowledgment: deviceInfo.firmwareVersion >= 147
+        )
+        if session == frequencyModeSession { ownedSatelliteMode = nil }
+        return .finished
     }
 
     public func setFrequencyScan(
@@ -961,18 +1217,29 @@ public class RadioController: ObservableObject {
         rxSubAudio: SubAudio?,
         txSubAudio: SubAudio?
     ) async throws {
+        let frequencyHz = try Self.frequencyModeHertz(frequencyMHz)
+        let session = frequencyModeSession
+        await frequencyModePermit.wait()
+        defer { frequencyModePermit.signal() }
+        try Task.checkCancellation()
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
         guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard frequencyMHz.isFinite, (0..<1073.741824).contains(frequencyMHz) else { throw ProtocolError.decodeError("Invalid scan frequency") }
-        let frequencyHz = UInt32(max(0, Int((frequencyMHz * 1_000_000.0).rounded())))
-        try await connection.setFreqModeParameters(
-            rxFreqHzX: frequencyHz,
-            txFreqHzX: frequencyHz,
-            rxSubAudio: rxSubAudio,
-            txSubAudio: txSubAudio,
-            mode: mode,
-            step: step,
-            includeExtendedParameters: supportsExtendedFrequencyModeParameters
-        )
+        do {
+            try await connection.setFreqModeParameters(
+                rxFreqHzX: frequencyHz,
+                txFreqHzX: frequencyHz,
+                rxSubAudio: rxSubAudio,
+                txSubAudio: txSubAudio,
+                mode: mode,
+                step: step,
+                includeExtendedParameters: supportsExtendedFrequencyModeParameters,
+                readAcknowledgment: deviceInfo.firmwareVersion >= 147
+            )
+        } catch ProtocolError.timeout {
+            // The monitor reads back the actual mode if the short acknowledgment is lost.
+        }
+        // An explicit rejection leaves the previous pass active and still eligible for restoration.
+        if session == frequencyModeSession { ownedSatelliteMode = nil }
     }
 
     public func getFrequencyScanStatus() async throws -> FrequencyModeStatus {
@@ -1078,6 +1345,7 @@ public class RadioController: ObservableObject {
         
         try await beginRegionSwitch()
         defer { endRegionSwitch() }
+        try Task.checkCancellation()
 
         let restoreRegionID = await MainActor.run {
             self.state?.status.currRegion ?? currentState.status.currRegion
@@ -1085,7 +1353,8 @@ public class RadioController: ObservableObject {
 
         let updatedStatus = try await switchHardwareRegionConfirming(
             regionID,
-            restoreRegionID: restoreRegionID
+            restoreRegionID: restoreRegionID,
+            reloadBank: true
         )
 
         // Hydrate channels explicitly for the target region, independent of any delayed status event.
@@ -1114,54 +1383,137 @@ public class RadioController: ObservableObject {
 
     /// Read a single memory slot without leaving the radio in another group.
     public func memoryChannel(inRegion regionID: Int, slot: Int) async throws -> Channel {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard let currentState = state,
-              (0..<currentState.deviceInfo.regionCount).contains(regionID),
-              (0..<currentState.deviceInfo.channelCount).contains(slot) else {
-            throw RadioError.invalidChannelID
-        }
-
-        let previousRegion = currentState.status.currRegion
-        let needsRestore = previousRegion != regionID
-
-        do {
-            if needsRestore {
-                try await connection.setRegion(regionID)
-                guard await pollStatusUntilRegionMatches(regionID)?.currRegion == regionID else {
-                    throw RadioError.connectionFailed
-                }
-            }
-
-            let channel = try await connection.getChannel(slot)
-
-            if needsRestore {
-                try await connection.setRegion(previousRegion)
-                _ = await pollStatusUntilRegionMatches(previousRegion)
-            }
-
-            return channel
-        } catch {
-            if needsRestore {
-                try? await connection.setRegion(previousRegion)
-            }
-            throw error
+        try await withScanHitMemoryGroup(regionID, slot: slot) {
+            try await connection.getChannel(slot)
         }
     }
 
-    /// Save a detected receive frequency as a receive-only memory channel.
+    private func withScanHitMemoryGroup<T>(
+        _ regionID: Int, slot: Int, _ operation: () async throws -> T
+    ) async throws -> T {
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+        try Task.checkCancellation()
+        guard isConnected else { throw BLEError.notConnected }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        guard (0..<deviceInfo.regionCount).contains(regionID),
+              (0..<min(30, deviceInfo.channelCount)).contains(slot) else { throw RadioError.invalidChannelID }
+        isPerformingMaintenance = true
+        defer {
+            accessingTemporaryMemoryGroup = false
+            isPerformingMaintenance = false
+        }
+
+        let session = frequencyModeSession
+        let initial = try await connection.getStatus()
+        guard !initial.isInTx else { throw RadioMaintenanceError.radioBusy }
+        let priorRegion = initial.currRegion
+        guard (0..<deviceInfo.regionCount).contains(priorRegion) else { throw ChannelPlanError.radioChanged }
+        let switched = priorRegion != regionID
+        accessingTemporaryMemoryGroup = switched
+
+        let result: Result<T, Error>
+        do {
+            if switched {
+                try await connection.setRegion(regionID)
+                guard await pollStatusUntilRegionMatches(regionID)?.currRegion == regionID else {
+                    throw RadioError.regionSwitchFailed
+                }
+            }
+            try Task.checkCancellation()
+            let value = try await operation()
+            guard try await connection.getStatus().currRegion == regionID else { throw ChannelPlanError.radioChanged }
+            result = .success(value)
+        } catch {
+            result = .failure(error)
+        }
+
+        guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+        if switched {
+            if let current = try? await connection.getStatus(), current.currRegion != regionID {
+                await publishHydratedState(status: current)
+                guard current.currRegion == priorRegion else { throw ChannelPlanError.radioChanged }
+            } else if !(await restoreRegionAfterFailedSwitch(priorRegion)) {
+                guard session == frequencyModeSession, isConnected else { throw BLEError.notConnected }
+                setChannelHydrationSuspended(true)
+                await disconnect()
+                throw RadioError.regionSwitchFailed
+            }
+        }
+        return try result.get()
+    }
+
+    /// Applies the exact slots approved in a channel plan after checking the live radio.
+    func writeReviewedChannels(_ writes: [ReviewedChannelWrite], inRegion region: Int) async throws {
+        guard isConnected, !writes.isEmpty else { throw ChannelPlanError.radioChanged }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        try await beginRegionSwitch()
+        defer { endRegionSwitch() }
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        isPerformingMaintenance = true
+        defer { isPerformingMaintenance = false }
+
+        let session = sessionID
+        guard (0..<deviceInfo.regionCount).contains(region),
+              try await connection.getStatus().currRegion == region else {
+            throw ChannelPlanError.radioChanged
+        }
+        for write in writes {
+            try Task.checkCancellation()
+            guard session == sessionID, isConnected else { throw ChannelPlanError.radioChanged }
+            guard (0..<min(30, deviceInfo.channelCount)).contains(write.id),
+                  write.channel.channelID == write.id else { throw RadioError.invalidChannelID }
+            try await validateChannelForWrite(write.channel)
+        }
+        var payloads: [Int: Data] = [:]
+        for write in writes {
+            try Task.checkCancellation()
+            guard session == sessionID, isConnected else { throw ChannelPlanError.radioChanged }
+            let raw = try await connection.readChannelPayload(write.id)
+            guard try ProtocolDecoder.decodeChannel(raw) == write.previous else {
+                throw ChannelPlanError.slotChanged(write.id)
+            }
+            var draft = write.channel
+            if draft.reverseFrequency == nil { draft.reverseFrequency = write.previous.reverseFrequency }
+            payloads[write.id] = try ProtocolEncoder.patchChannelPayload(raw, from: write.previous, to: draft)
+        }
+
+        var confirmed = 0
+        for write in writes {
+            do {
+                try Task.checkCancellation()
+                guard session == sessionID, isConnected else { throw ChannelPlanError.radioChanged }
+                let status = try await connection.getStatus()
+                try Task.checkCancellation()
+                guard session == sessionID, isConnected, status.currRegion == region else { throw ChannelPlanError.radioChanged }
+                guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+                guard let payload = payloads[write.id] else { throw ProtocolError.invalidReply }
+                try await connection.writeChannelPayload(payload, region: region)
+                // Verify an already-issued write even if cancellation arrives in flight.
+                guard session == sessionID, isConnected else { throw ChannelPlanError.radioChanged }
+                let readback = try await connection.getChannel(write.id)
+                guard try await connection.getStatus().currRegion == region, session == sessionID, isConnected,
+                      ProtocolEncoder.encodeChannel(readback) == ProtocolEncoder.encodeChannel(try ProtocolDecoder.decodeChannel(payload)) else {
+                    throw RadioError.channelWriteUnconfirmed
+                }
+                channels[region, default: [:]][write.id] = readback
+                confirmed += 1
+            } catch {
+                throw ChannelPlanError.writeFailed(confirmed: confirmed, slot: write.id, detail: error.localizedDescription)
+            }
+        }
+        objectWillChange.send()
+    }
+
+    /// Save a reviewed receive-only channel and publish it after radio readback.
     public func saveScanHit(
         frequencyMHz: Double,
         rxSubAudio: SubAudio?,
         inRegion regionID: Int,
-        slot: Int
+        replacing previous: Channel
     ) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        guard let currentState = state,
-              (0..<currentState.deviceInfo.regionCount).contains(regionID),
-              (0..<currentState.deviceInfo.channelCount).contains(slot) else {
-            throw RadioError.invalidChannelID
-        }
-
+        let slot = previous.channelID
         var channel = Channel.empty(channelID: slot)
         channel.rxFreq = frequencyMHz
         channel.txFreq = frequencyMHz
@@ -1170,12 +1522,26 @@ public class RadioController: ObservableObject {
         channel.scan = true
         channel.name = String(format: "SCAN %.1f", frequencyMHz)
 
-        try await validateChannelForWrite(channel)
-        try await connection.setRegionChannel(regionID: regionID, slot: slot, channel: channel)
-
-        var regionChannels = channels[regionID] ?? [:]
-        regionChannels[slot] = channel
-        channels[regionID] = regionChannels
+        let confirmed = try await withScanHitMemoryGroup(regionID, slot: slot) {
+            try await validateChannelForWrite(channel)
+            guard !previous.fixedFreq, !previous.fixedBandwidth, !previous.fixedTxPower else {
+                throw ChannelPlanError.invalid("This channel is locked on the radio. Choose another slot.")
+            }
+            guard try await connection.getChannel(slot) == previous else {
+                throw ChannelPlanError.slotChanged(slot)
+            }
+            let status = try await connection.getStatus()
+            guard status.currRegion == regionID else { throw ChannelPlanError.radioChanged }
+            guard !status.isInTx else { throw RadioMaintenanceError.radioBusy }
+            try Task.checkCancellation()
+            try await connection.setRegionChannel(regionID: regionID, slot: slot, channel: channel)
+            let readback = try await connection.getChannel(slot)
+            guard ProtocolEncoder.encodeChannel(readback) == ProtocolEncoder.encodeChannel(channel) else {
+                throw RadioError.scanHitUnconfirmed
+            }
+            return readback
+        }
+        channels[regionID, default: [:]][slot] = confirmed
         objectWillChange.send()
     }
 
@@ -1200,28 +1566,84 @@ public class RadioController: ObservableObject {
         try await connection.getPFActionsRaw()
     }
 
+    @MainActor
     public func refreshFMRadioStatus() async throws {
+        let session = sessionID
+        guard isConnected else { throw BLEError.notConnected }
         guard deviceInfo.supportsRadio else { throw ProtocolError.commandFailed(.notSupported, "This radio has no FM broadcast receiver") }
         let status = try await connection.getFMRadioStatus()
-        await MainActor.run { self.fmRadioStatus = status }
+        guard isConnected, session == sessionID else { throw BLEError.notConnected }
+        if fmRadioStatus != status { fmRadioStatus = status }
     }
 
+    // The ACK can precede both the start and the end of a seek. Only poll status,
+    // never repeat the write, and do not carry an operation across connections.
+    @MainActor
+    private func performFMCommand(timeout: Duration, send: () async throws -> Void,
+                                  confirmed: (FMRadioStatus) -> Bool) async throws {
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        guard isConnected else { throw BLEError.notConnected }
+        let session = sessionID
+        try Task.checkCancellation()
+        try await send()
+        let deadline = ContinuousClock.now + timeout
+        repeat {
+            try Task.checkCancellation()
+            guard session == sessionID, isConnected else { throw BLEError.notConnected }
+            guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+            try await refreshFMRadioStatus()
+            if let status = fmRadioStatus, confirmed(status) { return }
+            try await Task.sleep(for: .milliseconds(300))
+        } while ContinuousClock.now < deadline
+        throw RadioMaintenanceError.fmUnconfirmed
+    }
+
+    @MainActor
     public func setFMRadioEnabled(_ enabled: Bool) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        try await connection.setRadioMode(enabled ? 2 : 0)
-        try await refreshFMRadioStatus()
+        try await performFMCommand(timeout: .seconds(3)) {
+            try await connection.setRadioMode(enabled ? 2 : 0)
+        } confirmed: { $0.isOn == enabled }
     }
 
+    public var fmBand: ClosedRange<Double> {
+        deviceInfo.firmwareVersion == 147 ? 87...108 : 64...108
+    }
+
+    public func acceptsFMFrequency(_ value: Double) -> Bool {
+        guard value.isFinite, fmBand.contains(value) else { return false }
+        // v147 converts to a 100 kHz tuner channel relative to 87 MHz.
+        return deviceInfo.firmwareVersion != 147 || (value * 10).rounded() / 10 == value
+    }
+
+    @MainActor
     public func tuneFMRadio(_ frequencyMHz: Double) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        try await connection.tuneFMRadio(frequencyMHz)
-        try await refreshFMRadioStatus()
+        guard acceptsFMFrequency(frequencyMHz) else {
+            throw deviceInfo.firmwareVersion == 147 ? RadioMaintenanceError.invalidV147Station : .unsupportedFrequency
+        }
+        try await performFMCommand(timeout: .seconds(3)) {
+            try await connection.tuneFMRadio(frequencyMHz)
+        } confirmed: {
+            $0.isOn && !$0.isSeeking && ($0.frequencyMHz * 100).rounded() == (frequencyMHz * 100).rounded()
+        }
     }
 
+    @MainActor
     public func seekFMRadio(up: Bool) async throws {
-        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
-        try await connection.seekFMRadio(up: up)
-        try await refreshFMRadioStatus()
+        let previous = fmRadioStatus?.frequencyMHz
+        var sawSeek = false
+        var candidate: Double?
+        try await performFMCommand(timeout: .seconds(15)) {
+            try await connection.seekFMRadio(up: up, expectsReply: deviceInfo.firmwareVersion != 147)
+        } confirmed: { status in
+            if status.isSeeking { sawSeek = true }
+            guard status.isOn, !status.isSeeking, acceptsFMFrequency(status.frequencyMHz),
+                  sawSeek || (previous != nil && previous != status.frequencyMHz) else {
+                candidate = nil
+                return false
+            }
+            defer { candidate = status.frequencyMHz }
+            return candidate == status.frequencyMHz
+        }
     }
 
     public func trustedBluetoothDevices() async throws -> [TrustedBluetoothDevice] {
@@ -1253,8 +1675,10 @@ public class RadioController: ObservableObject {
     }
 
     /// Set the volume level (0-100)
-    public func setVolume(_ level: Int) async throws {
-        try await connection.setVolume(level)
+    @discardableResult
+    public func setVolume(_ level: Int) async throws -> Int {
+        guard !isPerformingMaintenance else { throw RadioMaintenanceError.operationInProgress }
+        return try await connection.setVolume(level)
     }
 }
 
@@ -1317,6 +1741,17 @@ extension RadioController: RadioBackupTransport {
     public func readBackupRegionName(_ index: Int) async throws -> String { try await connection.getRegionName(index) }
     public func writeBackupRegionName(_ name: String, index: Int) async throws { try await connection.setRegionName(index, name: name) }
     public func readBackupSettings() async throws -> Data { try await connection.readSettingsPayload() }
+    public func readBackupStartupText() async throws -> Data? {
+        guard StartupText.supports(firmwareVersion: deviceInfo.firmwareVersion) else { return nil }
+        do { return try await connection.readStartupTextRecord() }
+        catch ProtocolError.commandFailed(.notSupported, _) { return nil }
+    }
+
+    public func writeBackupStartupText(_ data: Data) async throws {
+        _ = try StartupText(record: data)
+        try await connection.writeStartupText(data)
+    }
+
     public func writeBackupSettings(_ data: Data) async throws { try await connection.writeSettingsPayload(data) }
     public func writeBackupBeacon(_ data: Data) async throws { try await connection.writeBeaconSettingsPayload(data) }
     public func writeBackupPath(_ path: String) async throws { try await connection.setAPRSPath(path) }
@@ -1327,7 +1762,7 @@ extension RadioController: RadioBackupTransport {
     }
 
     public func readBackupBeacon() async throws -> Data? {
-        do { return try await connection.readBeaconSettingsPayload() }
+        do { return try await connection.readBeaconSettingsPayload(firmwareVersion: deviceInfo.firmwareVersion) }
         catch ProtocolError.commandFailed(.notSupported, _) { return nil }
     }
 
@@ -1378,6 +1813,8 @@ public enum RadioError: LocalizedError {
     case dataTooLong
     case regionSwitchFailed
     case regionNameUnconfirmed
+    case scanHitUnconfirmed
+    case channelWriteUnconfirmed
     
     public var errorDescription: String? {
         switch self {
@@ -1393,6 +1830,8 @@ public enum RadioError: LocalizedError {
             return "Radio did not confirm the requested memory group."
         case .regionNameUnconfirmed:
             return "The radio returned a different memory group name."
+        case .scanHitUnconfirmed, .channelWriteUnconfirmed:
+            return "The radio returned different channel data after saving. Check the slot before trying again."
         }
     }
 }

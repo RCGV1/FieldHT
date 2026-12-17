@@ -4,12 +4,13 @@ struct VFOEditSheet: View {
     let channel: Channel
     let onUpdate: (Channel) -> Void
     @Environment(\.dismiss) var dismiss
+    @EnvironmentObject private var radioManager: RadioManager
 
     @State private var rxFreqString: String
     @State private var txFreqString: String
     @State private var isSimplex: Bool
     @State private var bandwidth: BandwidthType
-    @State private var txPower: ChannelTransmitPower?
+    @State private var txPower: ChannelTransmitPower
     @State private var scan: Bool
 
     init(channel: Channel, onUpdate: @escaping (Channel) -> Void) {
@@ -71,9 +72,8 @@ struct VFOEditSheet: View {
                     }
 
                     Picker("TX Power", selection: $txPower) {
-                        if channel.transmitPower == nil { Text("Custom").tag(nil as ChannelTransmitPower?) }
-                        ForEach(ChannelTransmitPower.allCases, id: \.self) { power in
-                            Text(power.rawValue).tag(Optional(power))
+                        ForEach(ChannelTransmitPower.choices(supportsMedium: radioManager.radioController?.deviceInfo.supportsMediumPower != false, current: channel.transmitPower), id: \.self) { power in
+                            Text(power.rawValue).tag(power)
                         }
                     }
                     Toggle("Scan", isOn: $scan)

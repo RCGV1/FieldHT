@@ -1,6 +1,9 @@
 #if DEBUG && (os(macOS) || targetEnvironment(simulator))
 import SwiftUI
 #if os(macOS)
+import FieldHTMacCore
+#endif
+#if os(macOS)
 import AppKit
 #else
 import UIKit
@@ -43,6 +46,12 @@ struct LocalSimulatorView: View {
     @State private var message = "Looking for the local simulator…"
     @State private var pendingRevision: Int?
     @State private var pendingAccepted = false
+    #if os(macOS)
+    @State private var radioFoundryState: RadioFoundryATTState?
+    @State private var kissTestPacket: String?
+    @State private var radioFoundryError: String?
+    @State private var readingRadioFoundry = false
+    #endif
     private var endpoint: URL {
         let setting = ProcessInfo.processInfo.environment["FIELDHT_LOCAL_SIMULATOR_PORT"]
         let port = setting.flatMap(UInt16.init).flatMap { $0 >= 1024 ? $0 : nil } ?? 8770
@@ -107,6 +116,9 @@ struct LocalSimulatorView: View {
                             }
                         }
                     }
+                    #if os(macOS)
+                    radioFoundryControls
+                    #endif
                     Text("Simulator keypad and firmware display")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -117,6 +129,62 @@ struct LocalSimulatorView: View {
         }
         .task { await followSimulator() }
     }
+
+    #if os(macOS)
+    private var radioFoundryControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("RadioFoundry · Firmware ATT").font(.headline)
+            Button("Read live radio state", systemImage: "antenna.radiowaves.left.and.right") {
+                Task { await readRadioFoundry() }
+            }
+            .disabled(readingRadioFoundry)
+            Button("Read KISS test packet", systemImage: "waveform") {
+                Task { await readRadioFoundryKISS() }
+            }
+            .disabled(readingRadioFoundry)
+            if let packet = kissTestPacket {
+                Text(packet).font(.caption.monospaced())
+            }
+            if let state = radioFoundryState {
+                let mode = state.transmitting ? "TX" : state.receiving ? "RX" : "Idle"
+                LabeledContent(mode) {
+                    Text("\(Double(state.frequencyHz) / 1_000_000, specifier: "%.5f") MHz · RSSI \(state.rssi)")
+                }
+                .accessibilityIdentifier("radiofoundry-firmware-att-state")
+            }
+            if let error = radioFoundryError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func readRadioFoundryKISS() async {
+        readingRadioFoundry = true
+        radioFoundryError = nil
+        defer { readingRadioFoundry = false }
+        do {
+            let frame = try await RadioFoundryATTClient().readKISSTestPacket()
+            kissTestPacket = "\(frame.source.displayValue)>\(frame.destination.displayValue):\(frame.information)"
+        } catch {
+            kissTestPacket = nil
+            radioFoundryError = error.localizedDescription
+        }
+    }
+
+    private func readRadioFoundry() async {
+        readingRadioFoundry = true
+        radioFoundryError = nil
+        defer { readingRadioFoundry = false }
+        do {
+            let client = RadioFoundryATTClient()
+            try await client.connect()
+            radioFoundryState = try await client.readState()
+        } catch {
+            radioFoundryState = nil
+            radioFoundryError = error.localizedDescription
+        }
+    }
+    #endif
 
     private func panelImage(_ png: Data) -> Image? {
         #if os(macOS)

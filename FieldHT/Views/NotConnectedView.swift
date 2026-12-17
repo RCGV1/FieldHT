@@ -10,6 +10,8 @@ import SwiftUI
 
 struct NotConnectedView: View {
     @EnvironmentObject private var radioManager: RadioManager
+    var openSatellitePlanner: (() -> Void)? = nil
+    var openConnect: (() -> Void)? = nil
 
     private struct Feature: Identifiable {
         let id = UUID()
@@ -44,6 +46,16 @@ struct NotConnectedView: View {
         ScrollView {
             VStack(spacing: 28) {
                 heroSection
+                VStack(spacing: 10) {
+                    if let openConnect {
+                        Button("Open Connect", systemImage: "antenna.radiowaves.left.and.right", action: openConnect)
+                            .buttonStyle(.borderedProminent)
+                    }
+                    if let openSatellitePlanner {
+                        Button("Plan Satellite Passes", systemImage: "globe.americas", action: openSatellitePlanner)
+                            .buttonStyle(.bordered)
+                    }
+                }
                 if radioManager.isConnecting || radioManager.isAutoReconnecting {
                     VStack(spacing: 12) {
                         ProgressView(radioManager.isAutoReconnecting ? "Reconnecting to saved radio..." : "Connecting to radio...")
@@ -63,7 +75,7 @@ struct NotConnectedView: View {
                         .foregroundStyle(.secondary)
                 }
                 featuresGrid
-                connectHint
+                if openConnect == nil { connectHint }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 28)
@@ -78,8 +90,11 @@ struct NotConnectedView: View {
                 Circle()
                     .fill(Color(.secondarySystemBackground))
                     .frame(width: 96, height: 96)
-                Image(systemName: "radio")
-                    .font(.system(size: 44, weight: .light))
+                Image("UVProOutline")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 50, height: 50)
+                    .accessibilityHidden(true)
                     .foregroundStyle(.secondary)
             }
 
@@ -87,7 +102,7 @@ struct NotConnectedView: View {
                 Text("FieldHT")
                     .font(.largeTitle.bold())
 
-                Text("Full radio control over Bluetooth.\nConnect your UV-PRO to unlock everything below.")
+                Text("Full radio control over Bluetooth.\nConnect your UV-PRO for radio controls.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

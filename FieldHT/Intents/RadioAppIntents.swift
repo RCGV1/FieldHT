@@ -9,6 +9,18 @@
 import AppIntents
 import Foundation
 
+private extension RadioManager {
+    func writeIntentSetting(_ change: @escaping (inout Settings) -> Void) async throws {
+        guard isConnected, let controller = radioController else { throw RadioNotConnectedError() }
+        guard !isBusy, switchingRegion == nil else { throw RadioMaintenanceError.operationInProgress }
+        let session = controller.sessionID
+        try await controller.updateSettings(change)
+        guard isConnected, radioController === controller, controller.sessionID == session else {
+            throw RadioNotConnectedError()
+        }
+    }
+}
+
 // MARK: - Switch Zone
 
 struct SwitchZoneIntent: AppIntent {
@@ -24,7 +36,9 @@ struct SwitchZoneIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        manager.setRegion(zone.zoneIndex)
+        guard let index = Int(zone.id), manager.regionNames.indices.contains(index),
+              manager.regionNames[index] == zone.name else { throw RadioError.invalidChannelID }
+        try await manager.setRegionAndVerify(index)
         return .result(dialog: "Switched to \(zone.name).")
     }
 }
@@ -47,9 +61,14 @@ struct SwitchChannelIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        switch slot {
-        case .a: manager.setChannelA(channel.channelID)
-        case .b: manager.setChannelB(channel.channelID)
+        guard let index = Int(channel.id), (0..<min(30, manager.memoryChannelCount)).contains(index),
+              let current = manager.radioController?.channel(channelID: index),
+              current.rxFreq > 0, current.rxFreq == channel.frequency, current.name == channel.name else {
+            throw RadioError.invalidChannelID
+        }
+        let selected = slot
+        try await manager.writeIntentSetting {
+            if selected == .a { $0.channelA = index } else { $0.channelB = index }
         }
         let slotLabel = slot == .a ? "A" : "B"
         let chName = channel.name.isEmpty ? "channel \(channel.id)" : channel.name
@@ -72,9 +91,9 @@ struct EnterVFOModeIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        switch slot {
-        case .a: manager.setChannelA(252) // VFO A channel ID
-        case .b: manager.setChannelB(251) // VFO B channel ID
+        let selected = slot
+        try await manager.writeIntentSetting {
+            if selected == .a { $0.channelA = 252 } else { $0.channelB = 251 }
         }
         let label = slot == .a ? "A" : "B"
         return .result(dialog: "Channel \(label) is now in VFO mode.")
@@ -97,7 +116,7 @@ struct SetSquelchIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
         let clamped = min(9, max(0, level))
-        manager.setSquelch(clamped)
+        try await manager.writeIntentSetting { $0.squelchLevel = clamped }
         return .result(dialog: "Squelch set to \(clamped).")
     }
 }
@@ -114,9 +133,8 @@ struct ToggleScanIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        let wasOn = manager.isScanning
-        manager.toggleScan()
-        return .result(dialog: wasOn ? "Scan disabled." : "Scan enabled.")
+        let isScanning = try await manager.setScanningAndVerify(nil)
+        return .result(dialog: isScanning ? "Scan enabled." : "Scan disabled.")
     }
 }
 
@@ -135,7 +153,8 @@ struct SetDualWatchIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        manager.setDualWatch(enabled)
+        let mode = (enabled ? ChannelType.a : .off).toProtocolValue()
+        try await manager.writeIntentSetting { $0.doubleChannel = mode }
         return .result(dialog: enabled ? "Dual watch enabled." : "Dual watch disabled.")
     }
 }
@@ -155,12 +174,8 @@ struct SetPowerSavingIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
-        guard let controller = manager.radioController,
-              var settings = controller.state?.settings else {
-            throw RadioNotConnectedError()
-        }
-        settings.powerSavingMode = enabled
-        Task { try? await controller.setSettings(settings) }
+        let saving = enabled
+        try await manager.writeIntentSetting { $0.powerSavingMode = saving }
         return .result(dialog: enabled ? "Power saving mode enabled." : "Power saving mode disabled.")
     }
 }
@@ -181,8 +196,9 @@ struct SetVolumeIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = try RadioIntentBridge.shared.requireConnected()
         let clamped = min(100, max(0, volume))
-        manager.setVolume(clamped)
-        return .result(dialog: "Volume set to \(clamped).")
+        guard let radio = manager.radioController else { throw BLEError.notConnected }
+        let confirmed = try await radio.setVolume(clamped)
+        return .result(dialog: "Volume set to \(confirmed) percent.")
     }
 }
 
