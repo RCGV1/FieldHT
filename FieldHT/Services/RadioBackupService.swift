@@ -113,9 +113,7 @@ public enum RadioBackupService {
                 try await radio.selectBackupRegion(region.index)
                 for var channel in region.channels.sorted(by: { $0.channelID < $1.channelID }) {
                     try Task.checkCancellation()
-                    if channel.reverseFrequency == nil {
-                        channel.reverseFrequency = try await radio.readBackupChannel(channel.channelID).reverseFrequency
-                    }
+                    channel.preserveSlotFlags(from: try await radio.readBackupChannel(channel.channelID))
                     startedWriting = true
                     try await radio.writeBackupChannel(channel, region: region.index)
                     let readback = try await radio.readBackupChannel(channel.channelID)
@@ -134,9 +132,7 @@ public enum RadioBackupService {
             try await returnToRegion(backupRegion, radio: radio)
             for var channel in backup.vfoChannels {
                 try Task.checkCancellation()
-                if channel.reverseFrequency == nil {
-                    channel.reverseFrequency = try await radio.readBackupChannel(channel.channelID).reverseFrequency
-                }
+                channel.preserveSlotFlags(from: try await radio.readBackupChannel(channel.channelID))
                 try await radio.writeBackupChannel(channel, region: nil)
                 let readback = try await radio.readBackupChannel(channel.channelID)
                 guard ProtocolEncoder.encodeChannel(readback) == ProtocolEncoder.encodeChannel(channel) else {

@@ -118,7 +118,7 @@ public struct ProtocolDecoder {
         let fixedBandwidth = try stream.readBool()
         let fixedTxPower = try stream.readBool()
         let mute = try stream.readBool()
-        let reverseFrequency = try stream.readInt(4) & 0x02 != 0
+        let flags = try stream.readInt(4)
 
 
         
@@ -147,7 +147,9 @@ public struct ProtocolDecoder {
             fixedTxPower: fixedTxPower,
             mute: mute,
             name: name,
-            reverseFrequency: reverseFrequency
+            reverseFrequency: flags & 2 != 0,
+            busyChannelLockout: flags & 4 != 0,
+            reservedChannelFlags: UInt8(flags & 0x09)
         )
     }
     

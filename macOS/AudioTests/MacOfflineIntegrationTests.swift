@@ -7,6 +7,37 @@ import FieldHTMacCore
 
 @MainActor
 final class MacOfflineIntegrationTests: XCTestCase {
+    func testVFOPreservesFlagsAndRejectsLockedAndStaleWrites() async throws {
+        let peer = MacOfflineRadio()
+        let session = MacRadioSession(link: peer, offlineRadios: [MacOfflineRadio.peer])
+        defer { session.disconnect() }
+        try await connect(session)
+        var source = try XCTUnwrap(session.channels.first)
+        source.channelID = 252
+        source.fixedFreq = true
+        source.fixedBandwidth = true
+        source.busyChannelLockout = true
+        source.reverseFrequency = true
+        source.reservedChannelFlags = 9
+        peer.setMemoryFixture(source, region: 0)
+        var changed = source
+        changed.preDeEmphBypass.toggle()
+        await session.updateVFO(changed, replacing: source)
+        XCTAssertNil(session.error)
+        XCTAssertEqual(session.channels.first { $0.channelID == 252 }, changed)
+        var invalid = changed
+        invalid.rxFreq = 146.55
+        await session.updateVFO(invalid, replacing: changed)
+        XCTAssertNotNil(session.error)
+        invalid = changed
+        invalid.bandwidth = changed.bandwidth == .wide ? .narrow : .wide
+        await session.updateVFO(invalid, replacing: changed)
+        XCTAssertNotNil(session.error)
+        peer.setMemoryFixture(source, region: 0)
+        await session.updateVFO(changed, replacing: changed)
+        XCTAssertNotNil(session.error)
+    }
+
     func testNoiseReductionVisibilityAndSettingsPreservationAcrossReconnect() async throws {
         let peer = MacOfflineRadio()
         peer.setStoredNoiseReduction(true)

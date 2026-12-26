@@ -178,7 +178,7 @@ final class MacOfflineRadio: MacSessionTransport {
             default: return Data([4])
             }
         case .readRFCh:
-            guard let id = body.first, id < 64 else { return Data([4]) }
+            guard let id = body.first, id < 64 || ([251, 252].contains(id) && channels[region]?[Int(id)] != nil) else { return Data([4]) }
             let channel = channels[region]?[Int(id)] ?? Self.emptyChannel(Int(id))
             return Data([0]) + ProtocolEncoder.encodeChannel(channel)
         case .writeRFCh:

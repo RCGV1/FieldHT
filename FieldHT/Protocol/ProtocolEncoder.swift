@@ -62,7 +62,10 @@ public struct ProtocolEncoder {
         stream.writeBool(channel.fixedBandwidth)
         stream.writeBool(channel.fixedTxPower)
         stream.writeBool(channel.mute)
-        stream.writeInt(channel.reverseFrequency == true ? 0x02 : 0, bitCount: 4)
+        var flags = Int(channel.reservedChannelFlags ?? 0) & 0x09
+        if channel.reverseFrequency == true { flags |= 0x02 }
+        if channel.busyChannelLockout == true { flags |= 0x04 }
+        stream.writeInt(flags, bitCount: 4)
         
         var nameData = Data(channelNameForWire(channel.name).utf8)
         nameData.append(contentsOf: repeatElement(0, count: 10 - nameData.count))
@@ -73,7 +76,9 @@ public struct ProtocolEncoder {
     
     public static func patchChannelPayload(_ raw: Data, from original: Channel, to updated: Channel) throws -> Data {
         let before = encodeChannel(original)
-        let after = encodeChannel(updated)
+        var draft = updated
+        draft.preserveSlotFlags(from: original)
+        let after = encodeChannel(draft)
         guard raw.count >= before.count else { throw ProtocolError.invalidReply }
         var result = Data(raw)
         for index in before.indices { result[index] ^= before[index] ^ after[index] }

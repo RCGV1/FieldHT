@@ -540,6 +540,47 @@ final class SimulatorReconnectTests: XCTestCase {
         XCTAssertEqual(radio.channel(channelID: 1)?.name, "NEW")
     }
 
+    func testLockedChannelPreservesExactFrequencyAndFlags() async throws {
+        let (manager, link, id) = makeFixture()
+        defer { manager.disconnect() }
+        var memory = Channel.empty(channelID: 0)
+        memory.rxFreq = 146.520001
+        memory.txFreq = 146.520001
+        memory.fixedFreq = true
+        memory.fixedBandwidth = true
+        memory.busyChannelLockout = true
+        memory.reverseFrequency = true
+        memory.reservedChannelFlags = 9
+        link.channelRecords[0] = memory
+        manager.connect(to: id)
+        try await waitUntil { manager.isConnected }
+        let radio = try XCTUnwrap(manager.radioController)
+        let original = try await radio.memoryChannel(inRegion: 0, slot: 0)
+        for index in 0..<3 {
+            var invalid = original
+            if index == 0 { invalid.rxFreq = 146.55 }
+            if index == 1 { invalid.txFreq = 146.55 }
+            if index == 2 { invalid.bandwidth = original.bandwidth == .wide ? .narrow : .wide }
+            do {
+                _ = try await radio.saveChannelEdit(invalid, replacing: original, inRegion: 0)
+                XCTFail("Locked field changed")
+            } catch ChannelPlanError.invalid {}
+        }
+        XCTAssertTrue(link.directChannelWrites.isEmpty)
+        var edited = original
+        edited.name = "LOCKED"
+        edited.rxSubAudio = .frequency(100)
+        edited.preDeEmphBypass.toggle()
+        let result = try await radio.saveChannelEdit(edited, replacing: original, inRegion: 0)
+        XCTAssertEqual(result, edited)
+        edited.busyChannelLockout = false
+        link.ignoreNextChannelWrite = true
+        do {
+            _ = try await radio.saveChannelEdit(edited, replacing: result, inRegion: 0)
+            XCTFail("Missing BCLO change must fail readback")
+        } catch RadioError.channelWriteUnconfirmed {}
+    }
+
     func testChannelEditorWritesOnceAndWaitsForReadback() async throws {
         let (manager, link, id) = makeFixture()
         defer { manager.disconnect() }

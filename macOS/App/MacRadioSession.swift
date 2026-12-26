@@ -500,14 +500,27 @@ final class MacRadioSession {
         }
     }
 
-    func updateVFO(_ channel: Channel) async {
+    func updateVFO(_ channel: Channel, replacing baseline: Channel) async {
         await perform {
             guard [251, 252].contains(channel.channelID) else { throw MacRadioError.invalidPacket }
             let issues = ChannelFrequencyValidator.issues(for: channel, ranges: self.frequencyRanges)
             guard issues.isEmpty else { throw MacRadioError.unsupported(issues.joined(separator: "\n")) }
-            _ = try await self.client.request(.writeRFCh, body: ProtocolEncoder.encodeChannel(channel))
-            let data = try await self.client.request(.readRFCh, body: ProtocolEncoder.encodeReadChannel(channel.channelID))
-            self.storeChannel(try ProtocolDecoder.decodeChannel(data))
+            let session = self.epoch
+            let (raw, current) = try await self.readMemory(channel.channelID)
+            guard self.epoch == session, current == baseline else {
+                throw MacRadioError.unsupported("The VFO changed. Reopen the editor to refresh it.")
+            }
+            guard !current.fixedFreq || (channel.rxFreq == current.rxFreq && channel.txFreq == current.txFreq),
+                  !current.fixedBandwidth || channel.bandwidth == current.bandwidth else {
+                throw MacRadioError.unsupported("The radio has locked this frequency or bandwidth.")
+            }
+            let payload = try ProtocolEncoder.patchChannelPayload(raw, from: current, to: channel)
+            _ = try await self.client.request(.writeRFCh, body: payload)
+            let (actual, confirmed) = try await self.readMemory(channel.channelID)
+            guard self.epoch == session, actual == payload else {
+                throw MacRadioError.unsupported("The radio did not confirm the VFO changes.")
+            }
+            self.storeChannel(confirmed)
         }
     }
 
