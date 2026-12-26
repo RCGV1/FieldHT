@@ -244,6 +244,7 @@ enum RadioToolsTests {
         var channel = try fixtureChannel(0)
         channel.txSubAudio = .dcs(DCS(n: 754))
         channel.reverseFrequency = true
+        channel.busyChannelLockout = true
         source.channels[1]?[0] = channel
         let backup = try await RadioBackupService.capture(from: source) { _, _ in }
         try expect(backup.vfoChannels.map(\.channelID) == [251, 252], "A false VFO flag must not hide verified slots")
@@ -266,15 +267,28 @@ enum RadioToolsTests {
         var slots = banks[1]["channels"] as! [[String: Any]]
         slots[0]["reverseFrequency"] = false
         slots[1].removeValue(forKey: "reverseFrequency")
+        slots[0]["busyChannelLockout"] = false
+        slots[1].removeValue(forKey: "busyChannelLockout")
         banks[1]["channels"] = slots
         json["regions"] = banks
+        var vfos = json["vfoChannels"] as! [[String: Any]]
+        vfos[0].removeValue(forKey: "busyChannelLockout")
+        vfos[1]["busyChannelLockout"] = true
+        json["vfoChannels"] = vfos
+        target.channels[1]?[251]?.busyChannelLockout = true
         let mixed = try RadioBackup.decode(JSONSerialization.data(withJSONObject: json))
+        target.channels[1]?[0]?.busyChannelLockout = true
+        target.channels[1]?[1]?.busyChannelLockout = true
+        target.channels[1]?[1]?.reservedChannelFlags = 9
         target.channels[1]?[0]?.reverseFrequency = true
         target.channels[1]?[1]?.reverseFrequency = true
         for _ in 0..<2 {
             try await RadioBackupService.restore(mixed, to: target) { _, _ in }
+            try expect(target.channels[1]?[251]?.busyChannelLockout == true && target.channels[1]?[252]?.busyChannelLockout == true, "VFO must inherit missing BCLO and restore explicit On")
             try expect(target.channels[1]?[0]?.reverseFrequency == false, "An explicit false from a backup must be restored")
             try expect(target.channels[1]?[1]?.reverseFrequency == true, "An omitted value must preserve its own slot")
+            try expect(target.channels[1]?[0]?.busyChannelLockout == false, "Restore explicit BCLO off")
+            try expect(target.channels[1]?[1]?.busyChannelLockout == true && target.channels[1]?[1]?.reservedChannelFlags == 9, "Keep target flags missing from backup")
             try expect(target.channels[1]?.count == 4, "Restoring a mixed backup must preserve the slot count")
         }
     }
@@ -295,6 +309,30 @@ enum RadioToolsTests {
         try expect(RadioCustomLocation(latitude: 91, longitude: 0) == nil, "Coordinates outside the valid range must be rejected")
 
         var raw = ProtocolEncoder.encodeChannel(try fixtureChannel(0))
+        for flags in UInt8.min...UInt8.max {
+            var record = raw
+            record[14] = flags
+            let decoded = try ProtocolDecoder.decodeChannel(record)
+            try expect(decoded.busyChannelLockout == (flags & 4 != 0), "BCLO polarity")
+            var toggled = decoded
+            toggled.busyChannelLockout = flags & 4 == 0
+            var expected = record
+            expected[14] ^= 4
+            try expect(try ProtocolEncoder.patchChannelPayload(record, from: decoded, to: toggled) == expected, "Only BCLO should change")
+            try expect(ProtocolEncoder.encodeChannel(decoded) == record, "Lost channel flags at byte 14: \(flags)")
+            try expect(ProtocolEncoder.encodeWriteRegionChannel(regionID: 2, slot: 0, channel: decoded)[15] == flags, "Lost group channel flags")
+        }
+        for flags in UInt8.min...UInt8.max {
+            var record = raw
+            record[13] = flags
+            let decoded = try ProtocolDecoder.decodeChannel(record)
+            try expect(!decoded.preDeEmphBypass == (flags & 8 == 0), "Pre/De-emphasis inverted polarity")
+            var changed = decoded
+            changed.preDeEmphBypass.toggle()
+            var expected = record
+            expected[13] ^= 8
+            try expect(try ProtocolEncoder.patchChannelPayload(record, from: decoded, to: changed) == expected, "Pre/De-emphasis changed neighboring flags")
+        }
         raw[14] |= 0x0A
         let channel = try ProtocolDecoder.decodeChannel(raw)
         try expect(channel.reverseFrequency == true, "Decode v147 byte 14 mask 02")

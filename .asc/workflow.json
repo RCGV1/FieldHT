@@ -8,7 +8,7 @@
     "EXPORT_OPTIONS": ".asc/ExportOptions.Release.plist",
     "ARCHIVE_PATH": ".asc/artifacts/FieldHT.xcarchive",
     "IPA_PATH": ".asc/artifacts/FieldHT.ipa",
-    "RELEASE_NOTES": "Scan status now follows the radio more closely. Review CSV imports before writing channels, edit DCS tones, and back up startup text and color. APRS settings now verify saved changes. Satellite tracking can restore your previous radio mode when a pass ends."
+    "RELEASE_NOTES": "Channels now has its own tab. Switch groups, follow sync progress, and retry missing channels without starting over.\n\n• Preview CSV imports and edit DCS tones.\n• Edit Busy Channel Lockout and Pre/De-emphasis on UV-Pro radios running firmware 147. Locked frequencies and bandwidth stay protected when you rename a channel.\n• See when scanning stops and where FM seek lands.\n• Check that your radio saved APRS and location-sharing settings.\n• Back up startup text and color with your channel settings.\n• Browse satellite passes and return to your previous radio mode when tracking ends.\n\nWe also improved Bluetooth reconnection and made it easier to tell nearby radios apart."
   },
   "before_all": "mkdir -p .asc/artifacts && asc auth status >/dev/null",
   "error": "echo workflow_failed >&2",

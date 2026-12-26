@@ -204,10 +204,14 @@ private struct MacVFOEditor: View {
     let session: MacRadioSession
     let channel: Channel
     @Environment(\.dismiss) private var dismiss
+    @State private var lockout: Bool
+    @State private var emphasis: Bool
     @State private var rx: String
     @State private var tx: String
     init(session: MacRadioSession, channel: Channel) {
         self.session = session; self.channel = channel
+        _lockout = State(initialValue: channel.busyChannelLockout == true)
+        _emphasis = State(initialValue: !channel.preDeEmphBypass)
         _rx = State(initialValue: String(format: "%.5f", channel.rxFreq))
         _tx = State(initialValue: String(format: "%.5f", channel.txFreq))
     }
@@ -215,8 +219,12 @@ private struct MacVFOEditor: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("VFO Free Tune").font(.title2.bold())
             Form {
-                TextField("Receive (MHz)", text: $rx)
-                TextField("Transmit (MHz)", text: $tx)
+                TextField("Receive (MHz)", text: $rx).disabled(channel.fixedFreq)
+                TextField("Transmit (MHz)", text: $tx).disabled(channel.fixedFreq)
+                if session.deviceInfo?.firmwareVersion == 147 {
+                    Toggle("Busy Channel Lockout", isOn: $lockout)
+                    Toggle("Pre/De-emphasis", isOn: $emphasis)
+                }
                 LabeledContent("TX Power", value: channel.transmitPower.rawValue)
             }
             Text("Existing tones, bandwidth and transmit power are preserved. Frequencies are checked against the radio's advertised ranges.")
@@ -226,9 +234,17 @@ private struct MacVFOEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Button("Tune") {
                     guard let rx = Double(rx), let tx = Double(tx), rx.isFinite, tx.isFinite else { return }
-                    var edited = channel; edited.rxFreq = rx; edited.txFreq = tx
+                    var edited = channel
+                    if !channel.fixedFreq {
+                        edited.rxFreq = rx
+                        edited.txFreq = tx
+                    }
+                    if session.deviceInfo?.firmwareVersion == 147 {
+                        edited.busyChannelLockout = lockout
+                        edited.preDeEmphBypass = !emphasis
+                    }
                     Task {
-                        await session.updateVFO(edited)
+                        await session.updateVFO(edited, replacing: channel)
                         if session.error == nil { dismiss() }
                     }
                 }.keyboardShortcut(.defaultAction)

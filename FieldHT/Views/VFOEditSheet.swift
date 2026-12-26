@@ -11,6 +11,8 @@ struct VFOEditSheet: View {
     @State private var isSimplex: Bool
     @State private var bandwidth: BandwidthType
     @State private var txPower: ChannelTransmitPower
+    @State private var lockout: Bool
+    @State private var emphasis: Bool
     @State private var scan: Bool
 
     init(channel: Channel, onUpdate: @escaping (Channel) -> Void) {
@@ -21,6 +23,8 @@ struct VFOEditSheet: View {
         _isSimplex = State(initialValue: abs(channel.rxFreq - channel.txFreq) < 0.00001)
         _bandwidth = State(initialValue: channel.bandwidth)
         _txPower = State(initialValue: channel.transmitPower)
+        _lockout = State(initialValue: channel.busyChannelLockout == true)
+        _emphasis = State(initialValue: !channel.preDeEmphBypass)
         _scan = State(initialValue: channel.scan)
     }
 
@@ -65,18 +69,25 @@ struct VFOEditSheet: View {
                     }
                 }
 
+                .disabled(channel.fixedFreq)
+
                 Section(header: Text("Transmission")) {
                     Picker("Bandwidth", selection: $bandwidth) {
                         Text("Narrow (12.5k)").tag(BandwidthType.narrow)
                         Text("Wide (25k)").tag(BandwidthType.wide)
                     }
 
+                    .disabled(channel.fixedBandwidth)
                     Picker("TX Power", selection: $txPower) {
                         ForEach(ChannelTransmitPower.choices(supportsMedium: radioManager.radioController?.deviceInfo.supportsMediumPower != false, current: channel.transmitPower), id: \.self) { power in
                             Text(power.rawValue).tag(power)
                         }
                     }
                     Toggle("Scan", isOn: $scan)
+                    if radioManager.radioController?.deviceInfo.firmwareVersion == 147 {
+                        Toggle("Busy Channel Lockout", isOn: $lockout)
+                        Toggle("Pre/De-emphasis", isOn: $emphasis)
+                    }
                 }
 
                 Section(footer: Text("Changes will be sent to the radio immediately on save.")) {
@@ -104,9 +115,15 @@ struct VFOEditSheet: View {
     private func save() {
         if let rx = Double(rxFreqString), let tx = Double(isSimplex ? rxFreqString : txFreqString) {
             var updated = channel
-            updated.rxFreq = rx
-            updated.txFreq = tx
-            updated.bandwidth = bandwidth
+            if !channel.fixedFreq {
+                updated.rxFreq = rx
+                updated.txFreq = tx
+            }
+            if !channel.fixedBandwidth { updated.bandwidth = bandwidth }
+            if radioManager.radioController?.deviceInfo.firmwareVersion == 147 {
+                updated.busyChannelLockout = lockout
+                updated.preDeEmphBypass = !emphasis
+            }
             updated.transmitPower = txPower
             updated.scan = scan
             onUpdate(updated)

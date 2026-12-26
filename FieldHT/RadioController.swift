@@ -859,7 +859,11 @@ public class RadioController: ObservableObject {
         let original = try ProtocolDecoder.decodeChannel(raw)
         if let expected, expected != original { throw ChannelPlanError.slotChanged(draft.channelID) }
         var draft = draft
-        if draft.reverseFrequency == nil { draft.reverseFrequency = original.reverseFrequency }
+        guard (!original.fixedFreq || (draft.rxFreq == original.rxFreq && draft.txFreq == original.txFreq)),
+              !original.fixedBandwidth || draft.bandwidth == original.bandwidth else {
+            throw ChannelPlanError.invalid("The radio has locked this frequency or bandwidth.")
+        }
+        draft.preserveSlotFlags(from: original)
         let beforeWrite = try await connection.getStatus()
         guard beforeWrite.currRegion == region, frequencyModeSession == session else { throw ChannelPlanError.radioChanged }
         guard !beforeWrite.isInTx else { throw RadioMaintenanceError.radioBusy }
@@ -1475,7 +1479,7 @@ public class RadioController: ObservableObject {
                 throw ChannelPlanError.slotChanged(write.id)
             }
             var draft = write.channel
-            if draft.reverseFrequency == nil { draft.reverseFrequency = write.previous.reverseFrequency }
+            draft.preserveSlotFlags(from: write.previous)
             payloads[write.id] = try ProtocolEncoder.patchChannelPayload(raw, from: write.previous, to: draft)
         }
 
@@ -1515,6 +1519,7 @@ public class RadioController: ObservableObject {
     ) async throws {
         let slot = previous.channelID
         var channel = Channel.empty(channelID: slot)
+        channel.preserveSlotFlags(from: previous)
         channel.rxFreq = frequencyMHz
         channel.txFreq = frequencyMHz
         channel.rxSubAudio = rxSubAudio

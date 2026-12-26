@@ -25,6 +25,8 @@ struct ChannelDetailView: View {
     @State private var txFreq: String
     @State private var txMod: ModulationType
     @State private var bandwidth: BandwidthType
+    @State private var lockout: Bool
+    @State private var emphasis: Bool
     @State private var scan: Bool
     @State private var talkAround: Bool
     @State private var txDisable: Bool
@@ -68,6 +70,8 @@ struct ChannelDetailView: View {
         _txFreq = State(initialValue: String(format: "%.5f", channel.txFreq))
         _txMod = State(initialValue: channel.txMod)
         _bandwidth = State(initialValue: channel.bandwidth)
+        _lockout = State(initialValue: channel.busyChannelLockout == true)
+        _emphasis = State(initialValue: !channel.preDeEmphBypass)
         _scan = State(initialValue: channel.scan)
         _talkAround = State(initialValue: channel.talkAround)
         _txDisable = State(initialValue: channel.txDisable)
@@ -143,6 +147,8 @@ struct ChannelDetailView: View {
         .onChange(of: scan) { _, _ in hasChanges = true }
         .onChange(of: talkAround) { _, _ in hasChanges = true }
         .onChange(of: txDisable) { _, _ in hasChanges = true }
+        .onChange(of: lockout) { _, _ in hasChanges = true }
+        .onChange(of: emphasis) { _, _ in hasChanges = true }
         .onChange(of: mute) { _, _ in hasChanges = true }
         .onChange(of: txPower) { _, _ in hasChanges = true }
         .onChange(of: rxSubAudio) { _, _ in hasChanges = true }
@@ -218,7 +224,7 @@ struct ChannelDetailView: View {
             HStack {
                 Text("RX Frequency")
                 Spacer()
-                TextField("MHz", text: $rxFreq)
+                TextField("MHz", text: $rxFreq).disabled(originalChannel.fixedFreq)
                     .keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing)
                     .focused($rxFieldFocused)
@@ -234,7 +240,7 @@ struct ChannelDetailView: View {
             HStack {
                 Text("TX Frequency")
                 Spacer()
-                TextField("MHz", text: $txFreq)
+                TextField("MHz", text: $txFreq).disabled(originalChannel.fixedFreq)
                     .keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing)
                     .focused($txFieldFocused)
@@ -263,6 +269,7 @@ struct ChannelDetailView: View {
                 }
             }
             
+            .disabled(originalChannel.fixedBandwidth)
             Picker("TX Power", selection: $txPower) {
                 ForEach(ChannelTransmitPower.choices(supportsMedium: radioManager.radioController?.deviceInfo.supportsMediumPower != false, current: originalChannel.transmitPower), id: \.self) { power in
                     Text(power.rawValue).tag(power)
@@ -282,6 +289,10 @@ struct ChannelDetailView: View {
         Section("Flags") {
             Toggle("Scan", isOn: $scan)
             Toggle("Talk Around", isOn: $talkAround)
+            if radioManager.radioController?.deviceInfo.firmwareVersion == 147 {
+                Toggle("Busy Channel Lockout", isOn: $lockout)
+                Toggle("Pre/De-emphasis", isOn: $emphasis)
+            }
             if radioManager.radioController?.deviceInfo.firmwareVersion == 147, originalChannel.reverseFrequency == true {
                 LabeledContent("Reverse Frequency", value: "On")
             }
@@ -333,13 +344,19 @@ struct ChannelDetailView: View {
         guard let rx = Double(rxFreq), let tx = Double(txFreq) else { return nil }
         var edited = originalChannel
         edited.name = name
-        edited.rxFreq = rx
-        edited.txFreq = tx
+        if !originalChannel.fixedFreq {
+            edited.rxFreq = rx
+            edited.txFreq = tx
+        }
+        if radioManager.radioController?.deviceInfo.firmwareVersion == 147 {
+            edited.busyChannelLockout = lockout
+            edited.preDeEmphBypass = !emphasis
+        }
         edited.txMod = txMod
         if txMod != channel.txMod || selectedRepeater != nil { edited.rxMod = txMod }
         edited.rxSubAudio = rxSubAudio
         edited.txSubAudio = txSubAudio
-        edited.bandwidth = bandwidth
+        if !originalChannel.fixedBandwidth { edited.bandwidth = bandwidth }
         edited.scan = scan
         edited.talkAround = talkAround
         edited.txDisable = txDisable
@@ -406,7 +423,7 @@ struct ChannelDetailView: View {
     }
 
     private func repeaterDraft(_ result: RepeaterResult) -> Channel? {
-        guard let receive = result.frequencyMHz else { return nil }
+        guard !originalChannel.fixedFreq, let receive = result.frequencyMHz else { return nil }
         var draft = channel
         draft.rxFreq = receive
         draft.txFreq = result.inputFreqMHz ?? receive

@@ -144,6 +144,15 @@ public struct Channel: Codable, Equatable {
     public var name: String
     /// Absent in backups made before this flag was decoded.
     public var reverseFrequency: Bool?
+    public var busyChannelLockout: Bool?
+    /// Unidentified bits in BASIC 13 byte 14. Never copy them across slots.
+    public var reservedChannelFlags: UInt8?
+
+    public mutating func preserveSlotFlags(from source: Channel) {
+        if reverseFrequency == nil { reverseFrequency = source.reverseFrequency }
+        if busyChannelLockout == nil { busyChannelLockout = source.busyChannelLockout }
+        reservedChannelFlags = source.reservedChannelFlags
+    }
     
     public var transmitPower: ChannelTransmitPower {
         get {
@@ -183,7 +192,9 @@ public struct Channel: Codable, Equatable {
         fixedTxPower: Bool,
         mute: Bool,
         name: String,
-        reverseFrequency: Bool? = nil
+        reverseFrequency: Bool? = nil,
+        busyChannelLockout: Bool? = nil,
+        reservedChannelFlags: UInt8? = nil
     ) {
         self.channelID = channelID
         self.txMod = txMod
@@ -206,5 +217,7 @@ public struct Channel: Codable, Equatable {
         self.mute = mute
         self.name = name
         self.reverseFrequency = reverseFrequency
+        self.busyChannelLockout = busyChannelLockout
+        self.reservedChannelFlags = reservedChannelFlags
     }
 }
